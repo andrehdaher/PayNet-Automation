@@ -10,7 +10,7 @@ function positiveInteger(name, fallback) {
 
 export const env = Object.freeze({
   port: positiveInteger("PORT", 5002),
-  host: process.env.HOST || "127.0.0.1",
+  host: process.env.HOST || "0.0.0.0",
   httpTimeout: positiveInteger("HTTP_TIMEOUT", 120000),
   browserTimeout: positiveInteger("BROWSER_TIMEOUT", 120000),
   browserHeadless: process.env.BROWSER_HEADLESS !== "false",
