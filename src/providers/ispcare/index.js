@@ -10,16 +10,16 @@ import {
 
 import { loginBrowser } from "./browser.js";
 
-export const inetProvider = Object.freeze({
-  http: {
+export const ispcareProvider = Object.freeze({
+  http: Object.freeze({
     login: loginHttp,
     search: searchHttp,
     prepare: prepareHttpPayment,
     submit: submitHttpPayment,
     confirm: confirmHttpPayment,
-  },
+  }),
 
-  browser: {
+  browser: Object.freeze({
     login: loginBrowser,
-  },
+  }),
 });

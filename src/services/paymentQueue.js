@@ -1,9 +1,15 @@
 const queues = new Map();
 
+// ==========================================
+// Enqueue payment by provider
+// ==========================================
+
 export const enqueuePayment = (providerId, task) => {
+
   if (
     typeof providerId !== "string" ||
-    !providerId.trim()
+    !providerId.trim() ||
+    providerId !== providerId.trim()
   ) {
     throw new Error("Invalid provider ID");
   }
@@ -12,34 +18,39 @@ export const enqueuePayment = (providerId, task) => {
     throw new Error("Payment task must be a function");
   }
 
-  // Get previous task
+  // Get previous provider task
+
   const previous =
     queues.get(providerId) || Promise.resolve();
 
   // Execute after previous task finishes
-  const current = previous.then(async () => {
 
-    try {
-      return await task();
-    } finally {
-    }
-  });
+  const current = previous.then(() => task());
 
-  // Clean up before returning the final result
+  // Clean up completed queue
+
   const finished = current.finally(() => {
+
     if (queues.get(providerId) === tail) {
       queues.delete(providerId);
     }
+
   });
 
   // Prevent failure from stopping the queue
+
   const tail = finished.catch(() => {});
 
-  // Save latest task
+  // Save latest provider task
+
   queues.set(providerId, tail);
 
   return finished;
 };
+
+// ==========================================
+// Check provider queue status
+// ==========================================
 
 export const isProviderBusy = (providerId) => {
   return queues.has(providerId);
