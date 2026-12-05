@@ -3,14 +3,33 @@ import {
   getPaymentStatus,
 } from "../services/paymentEngine.js";
 
+import { providers } from "../config/providers.js";
+
+// ==========================================
+// Validate order ID
+// ==========================================
+
+const isValidOrderId = (orderId) => {
+  return (
+    typeof orderId === "string" &&
+    orderId.trim().length > 0 &&
+    orderId === orderId.trim() &&
+    orderId.length <= 128
+  );
+};
+
+// ==========================================
+// 1. Process payment
+// ==========================================
+
 export const processPayment = async (req, res) => {
-  try {
-    const {
-      orderId,
-      provider,
-      phone,
-      amount,
-    } = req.body ?? {};
+
+  const {
+    orderId,
+    provider,
+    phone,
+    amount,
+  } = req.body ?? {};
 
   try {
 
@@ -143,12 +162,22 @@ export const processPayment = async (req, res) => {
 // ==========================================
 
 export const paymentStatus = async (req, res) => {
-  try {
-    const result = await getPaymentStatus(
-      req.params.orderId
-    );
 
-    return res.json(result);
+  const { orderId } = req.params;
+
+  try {
+
+    if (!isValidOrderId(orderId)) {
+
+      return res.status(400).json({
+        success: false,
+        reason: "INVALID_ORDER_ID",
+      });
+    }
+
+    const result = await getPaymentStatus(orderId);
+
+    return res.status(200).json(result);
 
   } catch (error) {
     console.error("[Payment Status] Failed:", {
