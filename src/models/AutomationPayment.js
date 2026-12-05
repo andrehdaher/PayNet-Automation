@@ -13,7 +13,11 @@ const automationPaymentSchema = new mongoose.Schema(
       required: true,
       immutable: true,
     },
-
+claim_id: {
+  type: String,
+  default: null,
+  immutable: true,
+},
     subscriber_id: {
       type: String,
       default: null,
@@ -149,11 +153,14 @@ automationPaymentSchema.index(
   { provider: 1, subscriber_id: 1 },
   {
     unique: true,
-    name: "one_unresolved_per_subscriber",
+    name: "one_unresolved_per_subscriber_v2",
+
     partialFilterExpression: {
       subscriber_id: { $type: "string" },
+
       status: {
         $in: [
+          "processing",
           "confirming",
           "verification_required",
         ],
@@ -161,7 +168,6 @@ automationPaymentSchema.index(
     },
   }
 );
-
 // Improve dashboard and queue queries
 automationPaymentSchema.index({
   provider: 1,

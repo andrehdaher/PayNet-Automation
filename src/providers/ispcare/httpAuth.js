@@ -1,41 +1,71 @@
 import { parseHtml } from "../../utils/html.js";
 
 export async function loginHttp(session, config) {
+
   const { client } = session;
-  const { username, password } = config;
+
+  const {
+    id,
+    name,
+    url,
+    username,
+    password,
+  } = config;
+
+  // =====================================
+  // 1. Validate provider session
+  // =====================================
+
+  if (
+    session.provider !== id ||
+    session.url !== url
+  ) {
+    throw new Error("Provider session mismatch");
+  }
 
   session.authenticated = false;
 
   // Validate credentials
+
   if (!username || !password) {
-    throw new Error("Missing INET credentials");
+    throw new Error(`Missing ${name} credentials`);
   }
 
-  // Open login page
+  console.log(`[${name}] Starting HTTP login`);
+
+  // =====================================
+  // 2. Open login page
+  // =====================================
+
   const loginPage = await client.get("/");
 
   if (!loginPage.ok()) {
     throw new Error(
-      `Login page error: ${loginPage.status()}`
+      `${name} login page error: ${loginPage.status()}`
     );
   }
 
-  // Parse login page HTML
+  // =====================================
+  // 3. Parse login page
+  // =====================================
+
   const loginHtml = await loginPage.text();
+
   const $login = parseHtml(loginHtml);
 
   const form = $login('form[name="loginForm"]');
 
   if (form.length !== 1) {
-    throw new Error("INET login form not found");
+    throw new Error(`${name} login form not found`);
   }
 
   // Check expected login form
+
   if (
     form.attr("action") !== "/" ||
     form.attr("method")?.toLowerCase() !== "post"
   ) {
-    throw new Error("Unexpected login form");
+    throw new Error(`${name} unexpected login form`);
   }
 
   const action = form
@@ -47,10 +77,13 @@ export async function loginHttp(session, config) {
     .val();
 
   if (action !== "login" || !submitValue) {
-    throw new Error("Unexpected login fields");
+    throw new Error(`${name} unexpected login fields`);
   }
 
-  // Stop if the form contains additional fields
+  // =====================================
+  // 4. Validate login form fields
+  // =====================================
+
   const knownFields = [
     "action",
     "username",
@@ -69,12 +102,14 @@ export async function loginHttp(session, config) {
 
   if (unexpectedFields) {
     throw new Error(
-      "Additional login fields require review"
+      `${name} additional login fields require review`
     );
   }
 
+  // =====================================
+  // 5. Send login request
+  // =====================================
 
-  // Send login request
   const response = await client.post("/", {
     form: {
       action,
@@ -84,15 +119,18 @@ export async function loginHttp(session, config) {
     },
   });
 
-
   if (!response.ok()) {
     throw new Error(
-      `INET login HTTP error: ${response.status()}`
+      `${name} login HTTP error: ${response.status()}`
     );
   }
 
-  // Parse response
+  // =====================================
+  // 6. Verify authentication
+  // =====================================
+
   const html = await response.text();
+
   const $ = parseHtml(html);
 
   const hasLoginForm =
@@ -102,16 +140,24 @@ export async function loginHttp(session, config) {
     $("body").text().includes("دفع فواتير");
 
   if (hasLoginForm || !hasDashboard) {
-    throw new Error("INET login could not be verified");
+    throw new Error(
+      `${name} login could not be verified`
+    );
   }
 
+  // =====================================
+  // 7. Update provider session
+  // =====================================
+
   session.authenticated = true;
+
   session.lastLoginAt = new Date();
 
+  console.log(`[${name}] HTTP login successful`);
 
   return {
     success: true,
-    provider: "inet",
+    provider: id,
     mode: "http",
     authenticated: true,
   };

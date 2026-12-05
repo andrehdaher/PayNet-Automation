@@ -10,24 +10,93 @@ import { normalizePhone } from "../utils/phoneUtils.js";
 
 const store = createMongoPaymentStore();
 
-export const executePayment = async ({ orderId, provider, phone, amount }) => {
+// =============================================
+// Execute payment
+// =============================================
+
+export const executePayment = async ({
+  orderId,
+  provider,
+  phone,
+  amount,
+}) => {
+
   // Validate payment data
-  if (!orderId || !Number.isSafeInteger(amount) || amount <= 0) {
+
+  if (
+    typeof orderId !== "string" ||
+    !orderId.trim() ||
+    orderId !== orderId.trim() ||
+    orderId.length > 128 ||
+    typeof provider !== "string" ||
+    !provider.trim() ||
+    provider !== provider.trim() ||
+    !Number.isSafeInteger(amount) ||
+    amount <= 0
+  ) {
     throw new Error("Invalid payment data");
   }
 
-  const paymentLabel = `[Payment ${JSON.stringify(orderId)}]`;
+  const paymentLabel =
+    `[Payment ${JSON.stringify(orderId)}] [${provider}]`;
 
-  const logPayment = (step) => console.log(`${paymentLabel} ${step}`);
+  const logPayment = (step) =>
+    console.log(`${paymentLabel} ${step}`);
+
+  const failure = (status, reason) => ({
+    success: false,
+    orderId,
+    provider,
+    status,
+    reason,
+  });
 
   const result = await enqueuePayment(provider, async () => {
     logPayment("started");
 
     let session;
     let existing;
+    let claimId = null;
+
     let stage = "initialization";
 
+    // =====================================
+    // Handle uncertain payment
+    // =====================================
+
+    const requireVerification = async (reason) => {
+
+      if (claimId) {
+
+        try {
+
+          await store.markVerificationRequired(
+            orderId,
+            reason,
+            claimId
+          );
+
+        } catch (error) {
+
+          console.error(
+            "[Payment Engine] Cannot save verification status:",
+            {
+              orderId,
+              provider,
+              errorName: error.name,
+            }
+          );
+        }
+      }
+
+      return failure(
+        "verification_required",
+        reason
+      );
+    };
+
     try {
+
       // =====================================
       // 1. Check existing order
       // =====================================
@@ -35,27 +104,27 @@ export const executePayment = async ({ orderId, provider, phone, amount }) => {
       existing = await store.getPayment(orderId);
 
       if (existing) {
-        if (existing.provider !== provider || existing.amount !== amount) {
-          return {
-            success: false,
-            orderId,
-            status: "verification_required",
-            reason: "ORDER_ID_CONFLICT",
-          };
+
+        if (
+          existing.provider !== provider ||
+          existing.amount !== amount
+        ) {
+          return failure(
+            "verification_required",
+            "ORDER_ID_CONFLICT"
+          );
         }
 
         if (existing.status !== "completed") {
-          return {
-            success: false,
-            orderId,
-            status: "verification_required",
-            reason: "ORDER_ALREADY_EXISTS",
-          };
+          return failure(
+            "verification_required",
+            "ORDER_ALREADY_EXISTS"
+          );
         }
       }
 
       // =====================================
-      // 2. Validate and normalize phone
+      // 2. Normalize phone
       // =====================================
 
       stage = "phone_validation";
@@ -63,17 +132,17 @@ export const executePayment = async ({ orderId, provider, phone, amount }) => {
       let normalizedPhone;
 
       try {
+
         normalizedPhone = normalizePhone(phone);
       } catch (error) {
         if (error.code === "INVALID_PHONE_FORMAT") {
-          logPayment("invalid phone format");
 
-          return {
-            success: false,
-            orderId,
-            status: existing ? "verification_required" : "manual_required",
-            reason: "INVALID_PHONE_FORMAT",
-          };
+          return failure(
+            existing
+              ? "verification_required"
+              : "manual_required",
+            "INVALID_PHONE_FORMAT"
+          );
         }
 
         throw error;
@@ -89,11 +158,24 @@ export const executePayment = async ({ orderId, provider, phone, amount }) => {
 
       const { config, adapter } = getProvider(provider);
 
-      if (config.mode !== "http") {
-        throw new Error("Unsupported provider mode");
+      if (
+        config.id !== provider ||
+        config.mode !== "http"
+      ) {
+        throw new Error("Invalid provider configuration");
       }
 
-      session = await getHttpSession(provider, config.url);
+      session = await getHttpSession(
+        config.id,
+        config.url
+      );
+
+      if (
+        session.provider !== provider ||
+        session.url !== config.url
+      ) {
+        throw new Error("Provider session mismatch");
+      }
 
       // =====================================
       // 4. Login
@@ -102,7 +184,20 @@ export const executePayment = async ({ orderId, provider, phone, amount }) => {
       stage = "login";
 
       if (!session.authenticated) {
-        await adapter.http.login(session, config);
+
+        const loginResult = await adapter.http.login(
+          session,
+          config
+        );
+
+        if (
+          loginResult?.success !== true ||
+          loginResult.provider !== provider ||
+          loginResult.authenticated !== true ||
+          session.authenticated !== true
+        ) {
+          throw new Error("Provider login not verified");
+        }
       }
 
       logPayment("session ready");
@@ -113,32 +208,70 @@ export const executePayment = async ({ orderId, provider, phone, amount }) => {
 
       stage = "search";
 
-      const searchResult = await adapter.http.search(session, phone);
+      const searchResult = await adapter.http.search(
+        session,
+        normalizedPhone
+      );
+
+      if (searchResult?.provider !== provider) {
+        return failure(
+          "verification_required",
+          "SEARCH_PROVIDER_MISMATCH"
+        );
+      }
 
       if (
-        !searchResult?.success ||
+        searchResult.success !== true ||
         searchResult.status !== "ready_for_payment"
       ) {
-        return {
-          success: false,
-          orderId,
-          status: existing ? "verification_required" : "manual_required",
-          reason: "SUBSCRIBER_SEARCH_FAILED",
-        };
+        return failure(
+          existing ||
+          searchResult.status !== "manual_required"
+            ? "verification_required"
+            : "manual_required",
+
+          "SUBSCRIBER_SEARCH_FAILED"
+        );
       }
 
       const subscriber = searchResult.subscriber;
 
+      let subscriberPhone;
+
+      try {
+
+        subscriberPhone = normalizePhone(
+          subscriber?.phone
+        );
+
+      } catch (error) {
+
+        if (error.code !== "INVALID_PHONE_FORMAT") {
+          throw error;
+        }
+
+        return failure(
+          existing
+            ? "verification_required"
+            : "manual_required",
+
+          "PHONE_MISMATCH"
+        );
+      }
+
       if (
-        !subscriber?.subscriberId ||
-        normalizePhone(subscriber.phone) !== normalizedPhone
+        typeof subscriber?.subscriberId !== "string" ||
+        !/^\d+$/.test(subscriber.subscriberId) ||
+        !subscriber.paymentPath ||
+        subscriberPhone !== normalizedPhone
       ) {
-        return {
-          success: false,
-          orderId,
-          status: existing ? "verification_required" : "manual_required",
-          reason: "PHONE_MISMATCH",
-        };
+        return failure(
+          existing
+            ? "verification_required"
+            : "manual_required",
+
+          "PHONE_MISMATCH"
+        );
       }
 
       logPayment("subscriber verified");
@@ -148,22 +281,34 @@ export const executePayment = async ({ orderId, provider, phone, amount }) => {
       // =====================================
 
       if (existing) {
-        if (existing.subscriber_id !== subscriber.subscriberId) {
-          return {
-            success: false,
-            orderId,
-            status: "verification_required",
-            reason: "ORDER_ID_CONFLICT",
-          };
+
+        if (
+          existing.subscriber_id !== subscriber.subscriberId ||
+          (
+            existing.phone &&
+            normalizePhone(existing.phone) !== normalizedPhone
+          )
+        ) {
+          return failure(
+            "verification_required",
+            "ORDER_ID_CONFLICT"
+          );
         }
+
+        logPayment("returning existing completed payment");
 
         return {
           success: true,
           orderId,
+          provider,
           status: "completed",
           amount: existing.amount,
-          receiptNumber: existing.receipt_number,
-          recordNumber: existing.record_number,
+
+          receiptNumber:
+            existing.receipt_number ?? null,
+
+          recordNumber:
+            existing.record_number ?? null,
         };
       }
 
@@ -173,46 +318,118 @@ export const executePayment = async ({ orderId, provider, phone, amount }) => {
 
       stage = "subscriber_guard";
 
-      const unresolved = await store.getUnresolvedPayment(
-        provider,
-        subscriber.subscriberId,
-      );
+      const unresolved =
+        await store.getUnresolvedPayment(
+          provider,
+          subscriber.subscriberId
+        );
 
       if (unresolved) {
-        return {
-          success: false,
-          orderId,
-          status: "verification_required",
-          reason: "SUBSCRIBER_HAS_UNRESOLVED_PAYMENT",
-        };
+        return failure(
+          "verification_required",
+          "SUBSCRIBER_HAS_UNRESOLVED_PAYMENT"
+        );
       }
 
       // =====================================
-      // 8. Prepare payment
+      // 8. Prepare payment form
       // =====================================
 
       stage = "preparation";
 
-      const prepared = await adapter.http.prepare(session, subscriber, amount);
+      const prepared = await adapter.http.prepare(
+        session,
+        subscriber,
+        amount
+      );
+
+      if (prepared?.provider !== provider) {
+        return failure(
+          "verification_required",
+          "PREPARATION_PROVIDER_MISMATCH"
+        );
+      }
+
+      if (
+        prepared.success !== true ||
+        prepared.status !== "payment_prepared" ||
+        prepared.subscriberId !== subscriber.subscriberId ||
+        prepared.amount !== amount
+      ) {
+        return failure(
+          "manual_required",
+          "PREPARATION_NOT_VERIFIED"
+        );
+      }
+
+      logPayment("payment prepared");
 
       // =====================================
-      // 9. Submit preparation
+      // 9. Reserve payment in MongoDB
+      // =====================================
+
+      stage = "preparation_reservation";
+
+      const reservation = await store.reservePreparation({
+        orderId,
+        provider,
+        subscriberId: subscriber.subscriberId,
+        amount,
+        phone: normalizedPhone,
+      });
+
+      if (reservation?.allowed !== true) {
+
+        return failure(
+          "verification_required",
+
+          typeof reservation?.reason === "string" &&
+          /^[A-Z0-9_]{1,80}$/.test(reservation.reason)
+            ? reservation.reason
+            : "PREPARATION_RESERVATION_FAILED"
+        );
+      }
+
+      if (
+        typeof reservation.claimId !== "string" ||
+        !reservation.claimId.trim()
+      ) {
+        return failure(
+          "verification_required",
+          "INVALID_PAYMENT_CLAIM"
+        );
+      }
+
+      claimId = reservation.claimId;
+
+      logPayment("preparation reserved in MongoDB");
+
+      // =====================================
+      // 10. Submit preparation
       // =====================================
 
       stage = "submit_preparation";
 
-      const confirmation = await adapter.http.submit(session, prepared);
+      const confirmation = await adapter.http.submit(
+        session,
+        prepared
+      );
+
+      if (confirmation?.provider !== provider) {
+
+        return await requireVerification(
+          "CONFIRMATION_PROVIDER_MISMATCH"
+        );
+      }
 
       if (
-        !confirmation?.success ||
+        confirmation.success !== true ||
         confirmation.status !== "awaiting_confirmation"
       ) {
-        return {
-          success: false,
-          orderId,
-          status: "manual_required",
-          reason: "PREPARATION_NOT_VERIFIED",
-        };
+
+        return await requireVerification(
+          "PREPARATION_NOT_VERIFIED"
+        );
       }
 
       // Validate confirmation data
@@ -221,20 +438,23 @@ export const executePayment = async ({ orderId, provider, phone, amount }) => {
         confirmation.amount !== amount ||
         confirmation.fee !== 0 ||
         confirmation.total !== amount ||
-        confirmation.subscriberId !== subscriber.subscriberId
+        confirmation.subscriberId !== subscriber.subscriberId ||
+        typeof confirmation.receiptNumber !== "string" ||
+        !confirmation.receiptNumber.trim() ||
+        typeof confirmation.transactionId !== "string" ||
+        !confirmation.transactionId.trim() ||
+        confirmation.receiptNumber !== confirmation.transactionId
       ) {
-        return {
-          success: false,
-          orderId,
-          status: "manual_required",
-          reason: "CONFIRMATION_MISMATCH",
-        };
+
+        return await requireVerification(
+          "CONFIRMATION_MISMATCH"
+        );
       }
 
       logPayment("preparation verified");
 
       // =====================================
-      // 10. Confirm financial payment
+      // 11. Confirm financial payment
       // =====================================
 
       stage = "confirmation";
@@ -245,37 +465,63 @@ export const executePayment = async ({ orderId, provider, phone, amount }) => {
         session,
         store,
         orderId,
+        claimId,
         subscriber,
         confirmation,
       });
 
       // =====================================
-      // 11. Successful payment
+      // 12. Validate completed payment
       // =====================================
 
-      if (result?.success === true && result.status === "completed") {
+      if (
+        result?.success === true &&
+        result.status === "completed"
+      ) {
+
+        if (
+          result.provider !== provider ||
+          result.orderId !== orderId ||
+          result.amount !== amount ||
+          result.subscriberId !== subscriber.subscriberId ||
+          result.receiptNumber !== confirmation.receiptNumber ||
+          result.transactionId !== confirmation.transactionId
+        ) {
+
+          return await requireVerification(
+            "PAYMENT_RESULT_MISMATCH"
+          );
+        }
+
+        logPayment("financial payment verified");
+
         return {
           success: true,
           orderId,
+          provider,
           status: "completed",
           amount: result.amount,
-          receiptNumber: result.receiptNumber ?? null,
-          recordNumber: result.recordNumber ?? null,
+
+          receiptNumber:
+            result.receiptNumber ?? null,
+
+          recordNumber:
+            result.recordNumber ?? null,
         };
       }
 
       // =====================================
-      // 12. Unknown payment result
+      // 13. Unknown payment result
       // =====================================
 
-      return {
-        success: false,
-        orderId,
-        status: "verification_required",
-        reason: /^[A-Z0-9_]{1,80}$/.test(result?.reason || "")
+      const reason =
+        typeof result?.reason === "string" &&
+        /^[A-Z0-9_]{1,80}$/.test(result.reason)
           ? result.reason
-          : "CONFIRMATION_NOT_VERIFIED",
-      };
+          : "CONFIRMATION_NOT_VERIFIED";
+
+      return await requireVerification(reason);
+
     } catch (error) {
       console.error("[Payment Engine] Failed:", {
         orderId,
@@ -285,30 +531,60 @@ export const executePayment = async ({ orderId, provider, phone, amount }) => {
         errorCode: error.code,
       });
 
+      const reason =
+        `FAILED_AT_${stage.toUpperCase()}`;
+
+      // Any failure after reservation
+      // requires financial verification
+
+      if (claimId) {
+        return await requireVerification(reason);
+      }
+
       const uncertain =
         Boolean(existing) ||
         [
           "initialization",
+          "provider_selection",
           "subscriber_guard",
+          "preparation_reservation",
           "submit_preparation",
           "confirmation",
         ].includes(stage);
 
-      return {
-        success: false,
-        orderId,
-        status: uncertain ? "verification_required" : "manual_required",
-        reason: `FAILED_AT_${stage.toUpperCase()}`,
-      };
+      return failure(
+        uncertain
+          ? "verification_required"
+          : "manual_required",
+
+        reason
+      );
+
     } finally {
+
+      // Close current provider session only
+
       if (session) {
-        await removeHttpSession(provider).catch(() => {});
+
+        await removeHttpSession(provider)
+          .catch((error) => {
+
+            console.error(
+              `[${provider}] Session cleanup failed:`,
+              error.name
+            );
+
+          });
       }
     }
   });
 
   logPayment(
-    `finished: ${result.status}${result.reason ? ` (${result.reason})` : ""}`,
+    `finished: ${result.status}${
+      result.reason
+        ? ` (${result.reason})`
+        : ""
+    }`
   );
 
   return result;
@@ -333,7 +609,11 @@ export const getPaymentStatus = async (orderId) => {
     provider: payment.provider,
     status: payment.status,
     amount: payment.amount,
-    receiptNumber: payment.receipt_number,
-    recordNumber: payment.record_number,
+
+    receiptNumber:
+      payment.receipt_number ?? null,
+
+    recordNumber:
+      payment.record_number ?? null,
   };
 };

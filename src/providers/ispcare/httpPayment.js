@@ -1,31 +1,58 @@
 import { parseHtml } from "../../utils/html.js";
-import {
-  normalizePhone,
-} from "../../utils/phoneUtils.js";
-import { writeFileSync } from "node:fs";
 
+import { normalizePhone } from "../../utils/phoneUtils.js";
 
-import {
-  readReceiptField,
-} from "../../utils/receiptUtils.js";
+import { providers } from "../../config/providers.js";
 
-import {
-  confirmWithGuard,
-} from "../../services/paymentGuard.js";
+import { confirmWithGuard } from "../../services/paymentGuard.js";
 
+// ==========================================
+// Payment request storage
+// ==========================================
 
+const preparationRequests = new WeakMap();
 const confirmationRequests = new WeakMap();
+
+// ==========================================
+// Validate provider session
+// ==========================================
+
+const requirePaymentSession = (session) => {
+
+  const provider = session?.provider;
+
+  if (!provider || !Object.hasOwn(providers, provider)) {
+    throw new Error("Invalid payment session provider");
+  }
+
+  const config = providers[provider];
+
+  if (!config.enabled || session.url !== config.url) {
+    throw new Error("Payment provider session mismatch");
+  }
+
+  if (!session.authenticated) {
+    throw new Error(`${provider} session is not authenticated`);
+  }
+
+  return provider;
+};
+
+// ==========================================
+// 1. Open payment page
+// ==========================================
 
 export const openHttpPaymentPage = async (
   session,
   subscriber
 ) => {
+
   // Validate session
-  if (!session.authenticated) {
-    throw new Error("INET session is not authenticated");
-  }
+
+  const provider = requirePaymentSession(session);
 
   // Validate subscriber
+
   if (
     !subscriber?.subscriberId ||
     !subscriber?.paymentPath
@@ -34,11 +61,10 @@ export const openHttpPaymentPage = async (
   }
 
   // Open payment form
+
   const response = await session.client.get(
     subscriber.paymentPath
   );
-
-
 
   if (!response.ok()) {
     throw new Error(
@@ -51,13 +77,16 @@ export const openHttpPaymentPage = async (
   const $ = parseHtml(html);
 
   // Check session
+
   if ($('form[name="loginForm"]').length > 0) {
+
     session.authenticated = false;
 
-    throw new Error("INET session expired");
+    throw new Error(`${provider} session expired`);
   }
 
   // Find payment form
+
   const form = $("#appForm");
 
   const amountInput = form.find(
@@ -73,10 +102,11 @@ export const openHttpPaymentPage = async (
     amountInput.length !== 1 ||
     receiptInput.length !== 1
   ) {
-    throw new Error("INET payment form not found");
+    throw new Error(`${provider} payment form not found`);
   }
 
   // Inspect payment form fields
+
   const fields = form
     .find("input[name], select[name], textarea[name]")
     .map((index, element) => ({
@@ -85,69 +115,78 @@ export const openHttpPaymentPage = async (
     }))
     .get();
 
+  // Verify subscriber ID
 
+  const subscriberId = form
+    .find('input[name="sub_id"]')
+    .val();
 
+  if (subscriberId !== subscriber.subscriberId) {
+    throw new Error("Payment subscriber ID mismatch");
+  }
 
+  // Get payment form destination
 
-// Verify subscriber ID
-const subscriberId = form
-  .find('input[name="sub_id"]')
-  .val();
+  const actionUrl = new URL(
+    form.attr("action") || response.url(),
+    response.url()
+  );
 
-if (subscriberId !== subscriber.subscriberId) {
-  throw new Error("Payment subscriber ID mismatch");
-}
+  if (
+    actionUrl.protocol !== "https:" ||
+    actionUrl.origin !== new URL(response.url()).origin ||
+    actionUrl.username ||
+    actionUrl.password
+  ) {
+    throw new Error("Unexpected payment form URL");
+  }
 
-// Get payment form destination
-const actionUrl = new URL(
-  form.attr("action") || response.url(),
-  response.url()
-);
+  if (form.attr("method")?.toLowerCase() !== "post") {
+    throw new Error("Unexpected payment form method");
+  }
 
-if (
-  actionUrl.protocol !== "https:" ||
-  actionUrl.origin !== new URL(response.url()).origin
-) {
-  throw new Error("Unexpected payment form URL");
-}
+  // Get submit button
 
-if (form.attr("method")?.toLowerCase() !== "post") {
-  throw new Error("Unexpected payment form method");
-}
+  const submit = form.find(
+    'input[type="submit"][name="submit_1_152"]'
+  );
 
-// Get submit button
-const submit = form.find(
-  'input[type="submit"][name="submit_1_152"]'
-);
+  if (submit.length !== 1 || !submit.val()) {
+    throw new Error("Payment submit button not found");
+  }
 
-if (submit.length !== 1 || !submit.val()) {
-  throw new Error("Payment submit button not found");
-}
+  return {
+    success: true,
 
+    status: "payment_page_opened",
 
-return {
-  success: true,
-  status: "payment_page_opened",
-  subscriberId,
-  fields,
+    provider,
 
-  formPath: actionUrl.pathname + actionUrl.search,
+    subscriberId,
 
-  formFields: form.serializeArray(),
+    fields,
 
-  submitValue: submit.val(),
+    formPath: actionUrl.pathname + actionUrl.search,
+
+    formFields: form.serializeArray(),
+
+    submitValue: submit.val(),
+  };
 };
 
-};
+// ==========================================
+// 2. Prepare payment
+// ==========================================
 
-// Temporary functions
 export const prepareHttpPayment = async (
   session,
   subscriber,
   amount,
-  notes = 'AeD'
+  notes = "AeD"
 ) => {
+
   // Validate amount
+
   const paymentAmount = Number(amount);
 
   if (
@@ -158,12 +197,14 @@ export const prepareHttpPayment = async (
   }
 
   // Load payment page
+
   const paymentPage = await openHttpPaymentPage(
     session,
     subscriber
   );
 
   // Prepare request body
+
   const body = new URLSearchParams();
 
   for (const field of paymentPage.formFields) {
@@ -171,6 +212,7 @@ export const prepareHttpPayment = async (
   }
 
   // Validate required fields
+
   const requiredFields = [
     "sub_id",
     "faccount_no",
@@ -183,34 +225,50 @@ export const prepareHttpPayment = async (
   ];
 
   for (const field of requiredFields) {
+
     if (body.getAll(field).length !== 1) {
       throw new Error(`Invalid payment field: ${field}`);
     }
   }
 
   // Verify subscriber
+
   if (body.get("sub_id") !== subscriber.subscriberId) {
     throw new Error("Subscriber ID mismatch");
   }
 
   // Set payment amount
+
   body.set("amount", String(paymentAmount));
+
+  // Set payment notes
+
   body.set("notes", String(notes));
 
   // Set submit button
-  body.set("submit_1_152", paymentPage.submitValue);
+
+  body.set(
+    "submit_1_152",
+    paymentPage.submitValue
+  );
 
   // Prevent using final confirmation form
+
   const action = body.get("pa");
 
-if (action !== "add_payment") {
-  throw new Error("Unexpected payment action");
-}
+  if (action !== "add_payment") {
+    throw new Error("Unexpected payment action");
+  }
 
-  return {
+  const prepared = {
     success: true,
+
     status: "payment_prepared",
+
+    provider: paymentPage.provider,
+
     subscriberId: subscriber.subscriberId,
+
     amount: paymentAmount,
 
     request: {
@@ -219,25 +277,48 @@ if (action !== "add_payment") {
       body,
     },
   };
+
+  // Bind preparation request to provider session
+
+  preparationRequests.set(prepared, {
+    session,
+
+    provider: paymentPage.provider,
+
+    path: prepared.request.path,
+
+    body: prepared.request.body.toString(),
+  });
+
+  return prepared;
 };
+
+// ==========================================
+// 3. Confirm financial payment
+// ==========================================
 
 export const confirmHttpPayment = async ({
   session,
   store,
   orderId,
+  claimId,
   subscriber,
   confirmation,
 }) => {
-  if (!session.authenticated) {
-    throw new Error("INET session is not authenticated");
-  }
+
+  const provider = requirePaymentSession(session);
+
+  // Validate confirmation
 
   if (
     confirmation?.success !== true ||
-    confirmation.status !== "awaiting_confirmation"
+    confirmation.status !== "awaiting_confirmation" ||
+    confirmation.provider !== provider
   ) {
     throw new Error("Invalid confirmation");
   }
+
+  // Validate subscriber
 
   if (
     confirmation.subscriberId !==
@@ -246,12 +327,16 @@ export const confirmHttpPayment = async ({
     throw new Error("Subscriber ID mismatch");
   }
 
+  // Validate payment totals
+
   if (
     confirmation.fee !== 0 ||
     confirmation.total !== confirmation.amount
   ) {
     throw new Error("Invalid payment totals");
   }
+
+  // Validate transaction reference
 
   if (
     confirmation.receiptNumber !==
@@ -262,15 +347,23 @@ export const confirmHttpPayment = async ({
 
   const phone = normalizePhone(subscriber.phone);
 
+  // Retrieve private confirmation request
+
   const stored = confirmationRequests.get(
     confirmation
   );
 
-  if (!stored || stored.session !== session) {
+  if (
+    !stored ||
+    stored.session !== session ||
+    stored.provider !== provider
+  ) {
     throw new Error("Confirmation request unavailable");
   }
 
   const { request } = stored;
+
+  // Validate final request data
 
   if (
     request.method !== "POST" ||
@@ -283,17 +376,38 @@ export const confirmHttpPayment = async ({
     throw new Error("Final confirmation data mismatch");
   }
 
+  // ======================================
   // Payment protection
+  // ======================================
+
   return confirmWithGuard({
     store,
+
     orderId,
-    provider: "inet",
+
+    provider,
+    
+    claimId,
+
     confirmation,
+
     phone,
+
     sendAndVerify: async () => {
-      // Prevent reuse of the prepared request
+
+      // Prevent reuse of the confirmation request
+
+      if (
+        confirmationRequests.get(confirmation) !== stored
+      ) {
+        throw new Error(
+          "Confirmation request already consumed"
+        );
+      }
+
       confirmationRequests.delete(confirmation);
 
+      // Send final financial confirmation
 
       const response = await session.client.post(
         request.path,
@@ -306,11 +420,10 @@ export const confirmHttpPayment = async ({
           },
 
           maxRetries: 0,
+
           maxRedirects: 0,
         }
       );
-
-
 
       if (!response.ok()) {
         throw new Error(
@@ -318,61 +431,59 @@ export const confirmHttpPayment = async ({
         );
       }
 
-const html = await response.text();
+      const html = await response.text();
 
-const $ = parseHtml(html);
+      const $ = parseHtml(html);
+
+      // Check session expiration
 
       if ($('form[name="loginForm"]').length > 0) {
+
         session.authenticated = false;
 
         throw new Error(
-          "Session expired during confirmation"
+          `${provider} session expired during confirmation`
         );
       }
 
-try {
-  const result = verifyHttpPayment($, {
-    ...confirmation,
-    phone,
-  });
+      // Verify final financial result
 
+      try {
 
-  return result;
+        return verifyHttpPayment($, {
+          ...confirmation,
+          provider,
+          phone,
+        });
 
-} catch (error) {
-  try {
-    writeFileSync(
-      "data/inet-final-response.html",
-      html,
-      {
-        encoding: "utf8",
-        mode: 0o600,
+      } catch (error) {
+
+        // Do not save sensitive payment HTML
+
+        console.error(
+          `[${provider}] Receipt verification failed:`,
+          {
+            orderId,
+            errorName: error.name,
+          }
+        );
+
+        throw error;
       }
-    );
-
-
-  } catch (fileError) {
-    console.error(
-      "[INET] Cannot save diagnostic file:",
-      fileError.code
-    );
-  }
-
-  console.error("[INET] Receipt verification failed:", {
-    orderId,
-    reason: error.message,
-  });
-
-  throw error;
-}
     },
   });
 };
 
+// ==========================================
+// 4. Read financial values
+// ==========================================
+
 const readFinancialValue = ($, labels) => {
+
   const matches = [];
 
   $("#app-data").find("tr").each((index, row) => {
+
     const cells = $(row).children("td, th");
 
     if (cells.length !== 2) {
@@ -386,6 +497,7 @@ const readFinancialValue = ($, labels) => {
       .replace(/[:：]\s*$/, "");
 
     if (labels.includes(label)) {
+
       matches.push(
         cells.eq(1).text().trim()
       );
@@ -408,17 +520,25 @@ const readFinancialValue = ($, labels) => {
 
   const amount = Number(value);
 
-  if (!Number.isFinite(amount) || amount < 0) {
+  if (
+    !Number.isFinite(amount) ||
+    amount < 0
+  ) {
     throw new Error("Invalid financial amount");
   }
 
   return amount;
 };
 
+// ==========================================
+// 5. Validate confirmation page
+// ==========================================
+
 export const validateHttpConfirmation = (
   $,
   expected
 ) => {
+
   const form = $("#appForm");
 
   if (form.length !== 1) {
@@ -426,7 +546,9 @@ export const validateHttpConfirmation = (
   }
 
   // Read hidden input
+
   const getField = (name) => {
+
     const input = form.find(
       `input[type="hidden"][name="${name}"]`
     );
@@ -451,16 +573,19 @@ export const validateHttpConfirmation = (
   const transactionId = getField("transid");
 
   // Validate confirmation action
+
   if (action !== "add_do_payment") {
     throw new Error("Unexpected confirmation action");
   }
 
   // Validate subscriber
+
   if (subscriberId !== expected.subscriberId) {
     throw new Error("Confirmation subscriber mismatch");
   }
 
   // Validate amount
+
   if (
     !Number.isSafeInteger(amount) ||
     amount <= 0 ||
@@ -469,12 +594,14 @@ export const validateHttpConfirmation = (
     throw new Error("Confirmation amount mismatch");
   }
 
-  // Validate receipt
+  // Validate receipt information
+
   if (!receiptNumber || !transactionId) {
     throw new Error("Missing receipt information");
   }
 
   // Validate confirmation button
+
   const confirmButton = form.find(
     'input[type="submit"][value="تأكيد"]'
   );
@@ -483,24 +610,41 @@ export const validateHttpConfirmation = (
     throw new Error("Confirmation button not found");
   }
 
+  // Validate fee and total
 
   const totals = validatePaymentTotals(
-  $,
-  expected.amount
-);
+    $,
+    expected.amount
+  );
 
-return {
-  success: true,
-  status: "awaiting_confirmation",
-  subscriberId,
-  amount,
-  receiptNumber,
-  transactionId,
-  fee: totals.fee,
-  total: totals.total,
+  return {
+    success: true,
+
+    status: "awaiting_confirmation",
+
+    subscriberId,
+
+    amount,
+
+    receiptNumber,
+
+    transactionId,
+
+    fee: totals.fee,
+
+    total: totals.total,
+  };
 };
-};
-export const validatePaymentTotals = ($, expectedAmount) => {
+
+// ==========================================
+// 6. Validate payment totals
+// ==========================================
+
+export const validatePaymentTotals = (
+  $,
+  expectedAmount
+) => {
+
   const fee = readFinancialValue($, [
     "الرسوم",
     "رسم الخدمة",
@@ -523,30 +667,61 @@ export const validatePaymentTotals = ($, expectedAmount) => {
     throw new Error("Payment total mismatch");
   }
 
-
-
   return {
     fee,
     total,
   };
 };
 
+// ==========================================
+// 7. Submit prepared payment
+// ==========================================
+
 export const submitHttpPayment = async (
   session,
   preparedPayment
 ) => {
-  if (!session.authenticated) {
-    throw new Error("INET session is not authenticated");
-  }
+
+  const provider = requirePaymentSession(session);
+
+  // Validate prepared payment
 
   if (
-    !preparedPayment.success ||
-    preparedPayment.status !== "payment_prepared"
+    preparedPayment?.success !== true ||
+    preparedPayment.status !== "payment_prepared" ||
+    preparedPayment.provider !== provider
   ) {
     throw new Error("Payment is not prepared");
   }
 
+  // Verify original preparation session
+
+  const storedPreparation = preparationRequests.get(
+    preparedPayment
+  );
+
+  if (
+    !storedPreparation ||
+    storedPreparation.session !== session ||
+    storedPreparation.provider !== provider
+  ) {
+    throw new Error(
+      "Preparation session mismatch or request unavailable"
+    );
+  }
+
   const { request } = preparedPayment;
+
+  // Prevent modifying the original request
+
+  if (
+    request.path !== storedPreparation.path ||
+    request.body.toString() !== storedPreparation.body
+  ) {
+    throw new Error("Prepared request was modified");
+  }
+
+  // Validate preparation action
 
   if (
     request.method !== "POST" ||
@@ -555,12 +730,16 @@ export const submitHttpPayment = async (
     throw new Error("Invalid preparation request");
   }
 
+  // Validate subscriber
+
   if (
     request.body.get("sub_id") !==
     preparedPayment.subscriberId
   ) {
     throw new Error("Subscriber ID mismatch");
   }
+
+  // Validate amount
 
   if (
     request.body.get("amount") !==
@@ -569,8 +748,14 @@ export const submitHttpPayment = async (
     throw new Error("Payment amount mismatch");
   }
 
-
   try {
+
+    // Prevent reuse of prepared request
+
+    preparationRequests.delete(preparedPayment);
+
+    // Submit preparation
+
     const response = await session.client.post(
       request.path,
       {
@@ -582,11 +767,10 @@ export const submitHttpPayment = async (
         },
 
         maxRetries: 0,
+
         maxRedirects: 0,
       }
     );
-
-
 
     if (!response.ok()) {
       throw new Error(
@@ -598,61 +782,82 @@ export const submitHttpPayment = async (
 
     const $ = parseHtml(html);
 
+    // Check session expiration
+
     if ($('form[name="loginForm"]').length > 0) {
+
       session.authenticated = false;
 
-      throw new Error("INET session expired");
+      throw new Error(`${provider} session expired`);
     }
 
-$("#app-data").find("tr").each((index, row) => {
-  const cells = $(row).children("td, th");
+    // Validate financial confirmation
 
-  if (cells.length === 2) {
-    const label = cells.eq(0).text().trim();
+    const confirmation = {
+      ...validateHttpConfirmation(
+        $,
+        preparedPayment
+      ),
 
+      provider,
+    };
 
-  }
-});
+    // Build final confirmation request
 
+    const finalRequest = buildConfirmationRequest(
+      $,
+      response.url()
+    );
 
-const confirmation = validateHttpConfirmation(
-  $,
-  preparedPayment
-);
+    // Bind final request to the same provider session
 
-// Prepare final confirmation request
-const finalRequest = buildConfirmationRequest(
-  $,
-  response.url()
-);
+    confirmationRequests.set(confirmation, {
+      session,
 
-// Keep request private and bound to this session
-confirmationRequests.set(confirmation, {
-  session,
-  request: finalRequest,
-});
+      provider,
 
+      request: finalRequest,
+    });
 
-
-return confirmation;
+    return confirmation;
 
   } catch (error) {
-    return {
-      success: false,
-      status: "manual_required",
-      subscriberId: preparedPayment.subscriberId,
-      amount: preparedPayment.amount,
-      reason: error.message,
-    };
+
+      console.error(
+    `[${provider}] Preparation verification failed:`,
+    {
+      errorName: error.name,
+      errorCode: error.code,
+    }
+  );
+
+  return {
+    success: false,
+    status: "verification_required",
+    provider,
+    subscriberId: preparedPayment.subscriberId,
+    amount: preparedPayment.amount,
+    reason: "PREPARATION_NOT_VERIFIED",
+  };
   }
 };
 
-const buildConfirmationRequest = ($, responseUrl) => {
+// ==========================================
+// 8. Build final confirmation request
+// ==========================================
+
+const buildConfirmationRequest = (
+  $,
+  responseUrl
+) => {
+
   const form = $("#appForm");
 
   if (form.length !== 1) {
     throw new Error("Confirmation form not found");
   }
+
+  // Validate destination
 
   const actionUrl = new URL(
     form.attr("action") || responseUrl,
@@ -661,23 +866,33 @@ const buildConfirmationRequest = ($, responseUrl) => {
 
   if (
     actionUrl.protocol !== "https:" ||
-    actionUrl.origin !== new URL(responseUrl).origin
+    actionUrl.origin !== new URL(responseUrl).origin ||
+    actionUrl.username ||
+    actionUrl.password
   ) {
     throw new Error("Invalid confirmation URL");
   }
+
+  // Validate request method
 
   if (form.attr("method")?.toLowerCase() !== "post") {
     throw new Error("Invalid confirmation method");
   }
 
   // Find final confirmation button
+
   const button = form.find(
     'input[type="submit"][value="تأكيد"]'
   );
 
-  if (button.length !== 1 || button.is(":disabled")) {
+  if (
+    button.length !== 1 ||
+    button.is(":disabled")
+  ) {
     throw new Error("Confirmation button not found");
   }
+
+  // Prevent unexpected button overrides
 
   if (
     button.attr("formaction") !== undefined ||
@@ -687,11 +902,15 @@ const buildConfirmationRequest = ($, responseUrl) => {
     throw new Error("Unexpected button overrides");
   }
 
+  // Build request body
+
   const body = new URLSearchParams();
 
   for (const field of form.serializeArray()) {
     body.append(field.name, field.value);
   }
+
+  // Add confirmation button
 
   const buttonName = button.attr("name");
 
@@ -700,6 +919,8 @@ const buildConfirmationRequest = ($, responseUrl) => {
   }
 
   body.append(buttonName, button.val());
+
+  // Validate required confirmation fields
 
   const requiredFields = [
     "pa",
@@ -710,6 +931,7 @@ const buildConfirmationRequest = ($, responseUrl) => {
   ];
 
   for (const name of requiredFields) {
+
     if (
       body.getAll(name).length !== 1 ||
       !body.get(name)
@@ -720,19 +942,48 @@ const buildConfirmationRequest = ($, responseUrl) => {
     }
   }
 
+  // Ensure final payment action
+
   if (body.get("pa") !== "add_do_payment") {
     throw new Error("Invalid final payment action");
   }
 
   return {
     path: actionUrl.pathname + actionUrl.search,
+
     method: "POST",
+
     body,
   };
 };
 
-export const verifyHttpPayment = ($, expected) => {
+// ==========================================
+// 9. Verify final payment result
+// ==========================================
+
+export const verifyHttpPayment = (
+  $,
+  expected
+) => {
+
+  const provider = expected?.provider;
+
+  // Validate provider
+
+  if (
+    !provider ||
+    !Object.hasOwn(providers, provider)
+  ) {
+    throw new Error(
+      "Invalid expected payment provider"
+    );
+  }
+
+  // Expected success message
+
   const successMessage = "تم إضافة الدفعة بنجاح";
+
+  // Read notification messages
 
   const messages = $("#ispcare-flash")
     .find('.ispcare-flash__item[role="alert"]')
@@ -744,19 +995,29 @@ export const verifyHttpPayment = ($, expected) => {
     )
     .get();
 
+  // Verify payment success
+
   if (!messages.includes(successMessage)) {
-    throw new Error("Payment success message not found");
+    throw new Error(
+      "Payment success message not found"
+    );
   }
 
+  // Return verified payment result
 
   return {
     success: true,
+
     status: "completed",
-    provider: "inet",
+
+    provider,
 
     subscriberId: expected.subscriberId,
+
     amount: expected.amount,
+
     receiptNumber: expected.receiptNumber,
+
     transactionId: expected.transactionId,
 
     recordNumber: null,

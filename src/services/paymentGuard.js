@@ -1,100 +1,217 @@
 export const confirmWithGuard = async ({
   store,
   orderId,
+  claimId,
   provider,
   confirmation,
   sendAndVerify,
   phone = null,
 }) => {
-  // Validate confirmation
+
+  // ==========================================
+  // 1. Validate payment identity
+  // ==========================================
+
+  const validString = (value) =>
+    typeof value === "string" &&
+    value.trim().length > 0 &&
+    value === value.trim();
+
   if (
-    !confirmation?.success ||
+    ![orderId, claimId, provider].every(validString)
+  ) {
+    throw new Error("Invalid payment identity");
+  }
+
+  // ==========================================
+  // 2. Validate confirmation
+  // ==========================================
+
+  if (
+    confirmation?.success !== true ||
     confirmation.status !== "awaiting_confirmation"
   ) {
     throw new Error("Invalid payment confirmation");
+  }
+
+  if (confirmation.provider !== provider) {
+    throw new Error("Confirmation provider mismatch");
+  }
+
+  if (
+    typeof confirmation.subscriberId !== "string" ||
+    !/^\d+$/.test(confirmation.subscriberId)
+  ) {
+    throw new Error("Invalid subscriber ID");
+  }
+
+  if (
+    !Number.isSafeInteger(confirmation.amount) ||
+    confirmation.amount <= 0
+  ) {
+    throw new Error("Invalid confirmation amount");
+  }
+
+  if (
+    confirmation.fee !== 0 ||
+    confirmation.total !== confirmation.amount
+  ) {
+    throw new Error("Invalid confirmation totals");
+  }
+
+  if (
+    !validString(confirmation.receiptNumber) ||
+    !validString(confirmation.transactionId) ||
+    confirmation.receiptNumber !== confirmation.transactionId
+  ) {
+    throw new Error("Invalid transaction reference");
   }
 
   if (typeof sendAndVerify !== "function") {
     throw new Error("Invalid confirmation handler");
   }
 
-  // Reserve payment
-  const reservation = await store.reserveConfirmation({
-    orderId,
+  // Preserve expected financial information
+
+  const expected = Object.freeze({
     provider,
     subscriberId: confirmation.subscriberId,
     amount: confirmation.amount,
     receiptNumber: confirmation.receiptNumber,
     transactionId: confirmation.transactionId,
+  });
+
+  // ==========================================
+  // 3. Reserve final confirmation
+  // ==========================================
+
+  const reservation = await store.reserveConfirmation({
+    orderId,
+    claimId,
+    ...expected,
     phone,
   });
 
-  if (!reservation.allowed) {
+  if (reservation?.allowed !== true) {
 
+    console.warn("[Payment Guard] Payment blocked:", {
+      orderId,
+      provider,
+      reason: reservation?.reason,
+    });
 
     return {
       success: false,
       status: "blocked",
-      reason: reservation.reason,
+      provider,
       orderId,
-      existingStatus: reservation.status,
+
+      reason:
+        reservation?.reason || "RESERVATION_NOT_ALLOWED",
+
+      existingStatus:
+        reservation?.status ?? null,
     };
   }
 
+  console.log("[Payment Guard] Confirmation reserved:", {
+    orderId,
+    provider,
+  });
 
   let stage = "SEND_AND_VERIFY";
 
   try {
-    // STEP 1: Send and verify payment
+
+    // ========================================
+    // 4. Send financial confirmation
+    // ========================================
 
     const result = await sendAndVerify();
 
+    // ========================================
+    // 5. Validate financial result
+    // ========================================
+
     stage = "VALIDATE_RECEIPT";
 
-if (
-  result?.success !== true ||
-  result.status !== "completed" ||
-  result.provider !== provider ||
-  result.subscriberId !== confirmation.subscriberId ||
-  result.amount !== confirmation.amount ||
-  result.receiptNumber !== confirmation.receiptNumber ||
-  result.transactionId !== confirmation.transactionId
-) {
-  throw new Error("Invalid verified payment result");
-}
+    if (
+      result?.success !== true ||
+      result.status !== "completed" ||
+      result.provider !== expected.provider ||
+      result.subscriberId !== expected.subscriberId ||
+      result.amount !== expected.amount ||
+      result.receiptNumber !== expected.receiptNumber ||
+      result.transactionId !== expected.transactionId
+    ) {
+      throw new Error("Invalid verified payment result");
+    }
 
+    // ========================================
+    // 6. Save completed payment
+    // ========================================
 
-    // STEP 2: Save result in database
     stage = "SAVE_COMPLETED";
 
+    await store.markCompleted(
+      orderId,
+      result,
+      claimId
+    );
 
-   await store.markCompleted(orderId, result);
+    console.log("[Payment Guard] Payment completed:", {
+      orderId,
+      provider,
+    });
 
     return {
       ...result,
       orderId,
+      provider,
     };
 
   } catch (error) {
+
+    // ========================================
+    // 7. Handle uncertain result
+    // ========================================
+
+    const reason = `${stage}_FAILED`;
+
     console.error("[Payment Guard] Failed:", {
       orderId,
+      provider,
       stage,
       errorName: error.name,
-      reason: String(error.message || "")
-        .split("\n")[0]
-        .slice(0, 200),
+      reason,
     });
 
-  try {
-  await store.markVerificationRequired(
-    orderId,
-    stage + "_FAILED"
-  );
-}
-catch (storageError) {
+    try {
+
+      await store.markVerificationRequired(
+        orderId,
+        reason,
+        claimId
+      );
+
+      console.warn(
+        "[Payment Guard] Verification required:",
+        {
+          orderId,
+          provider,
+          reason,
+        }
+      );
+
+    } catch (storageError) {
+
       console.error(
-        "[Payment Guard] Failed to save verification status:",
-        storageError.name
+        "[Payment Guard] Cannot save verification status:",
+        {
+          orderId,
+          provider,
+          errorName: storageError.name,
+        }
       );
     }
 
@@ -102,7 +219,8 @@ catch (storageError) {
       success: false,
       status: "verification_required",
       orderId,
-      reason: stage + "_FAILED",
+      provider,
+      reason,
     };
   }
 };

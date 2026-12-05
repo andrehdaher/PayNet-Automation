@@ -1,15 +1,58 @@
 import "dotenv/config";
 
-export const providers = Object.freeze({
-  inet: Object.freeze({
-    id: "inet",
-    name: "INET",
-    enabled: process.env.INET_ENABLED === "true",
-    mode: process.env.INET_MODE || "http",
-    url: process.env.INET_URL || "",
-    username: process.env.INET_USERNAME || "",
-    password: process.env.INET_PASSWORD || "",
-    phonePrefix: process.env.INET_PHONE_PREFIX || "",
+// ==========================================
+// Create provider configuration
+// ==========================================
+
+const createProvider = (id, name, adapter = "ispcare") => {
+
+  const prefix = id.toUpperCase();
+
+  return Object.freeze({
+    id,
+    name,
+    adapter,
+
+    enabled:
+      process.env[`${prefix}_ENABLED`] === "true",
+
+    mode:
+      process.env[`${prefix}_MODE`] || "http",
+
+    url:
+      process.env[`${prefix}_URL`] || "",
+
+    username:
+      process.env[`${prefix}_USERNAME`] || "",
+
+    password:
+      process.env[`${prefix}_PASSWORD`] || "",
+
+    phonePrefix:
+      process.env[`${prefix}_PHONE_PREFIX`] || "",
+
     searchOperator: "like",
-  }),
+  });
+};
+
+// ==========================================
+// Registered providers
+// ==========================================
+
+export const providers = Object.freeze({
+
+  inet: createProvider("inet", "INET"),
+
+  takamol: createProvider("takamol", "Takamol"),
+
+  lema: createProvider("lema", "Lema"),
+
+  bitakat: createProvider("bitakat", "Bitakat"),
+
+  mts: createProvider("mts", "MTS"),
+
+  line: createProvider("line", "Line"), 
+
+  scsnet: createProvider("scsnet", "SCSNet"),
+
 });

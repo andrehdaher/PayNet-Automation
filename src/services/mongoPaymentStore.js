@@ -1,4 +1,17 @@
+import { randomUUID } from "node:crypto";
+
 import AutomationPayment from "../models/AutomationPayment.js";
+
+const unresolvedStatuses = [
+  "processing",
+  "confirming",
+  "verification_required",
+];
+
+const validString = (value) =>
+  typeof value === "string" &&
+  value.trim().length > 0 &&
+  value === value.trim();
 
 export function createMongoPaymentStore() {
 
@@ -7,9 +20,11 @@ export function createMongoPaymentStore() {
   // =====================================
 
   const getPayment = async (orderId) => {
+
     return AutomationPayment.findOne({
       order_id: orderId,
     }).lean();
+
   };
 
   // =====================================
@@ -20,43 +35,138 @@ export function createMongoPaymentStore() {
     provider,
     subscriberId
   ) => {
+
     if (
-      typeof subscriberId !== "string" ||
-      !subscriberId.trim()
+      !validString(provider) ||
+      !validString(subscriberId)
     ) {
-      throw new Error("Invalid subscriber ID");
+      throw new Error("Invalid subscriber identity");
     }
 
     return AutomationPayment.findOne({
       provider,
+
       subscriber_id: subscriberId,
 
       status: {
-        $in: [
-          "confirming",
-          "verification_required",
-        ],
+        $in: unresolvedStatuses,
       },
+
     }).lean();
   };
 
   // =====================================
-  // 3. Reserve payment
+  // 3. Reserve payment before preparation
+  // =====================================
+
+  const reservePreparation = async ({
+    orderId,
+    provider,
+    subscriberId,
+    amount,
+    phone = null,
+    notes = "AeD",
+  }) => {
+
+    if (
+      ![orderId, provider, subscriberId].every(validString) ||
+      !Number.isSafeInteger(amount) ||
+      amount <= 0
+    ) {
+      throw new Error("Invalid payment details");
+    }
+
+    const claimId = randomUUID();
+
+    try {
+
+      await AutomationPayment.create({
+
+        order_id: orderId,
+
+        provider,
+
+        claim_id: claimId,
+
+        subscriber_id: subscriberId,
+
+        phone,
+
+        amount,
+
+        notes,
+
+        status: "processing",
+
+        stage: "preparation_reserved",
+
+        started_at: new Date(),
+
+      });
+
+      console.log(
+        "[Mongo Payment Store] Preparation reserved:",
+        { orderId, provider }
+      );
+
+      return {
+        allowed: true,
+        status: "processing",
+        claimId,
+      };
+
+    } catch (error) {
+
+      if (error.code !== 11000) {
+        throw error;
+      }
+
+      const existing = await getPayment(orderId);
+
+      if (existing) {
+
+        if (
+          existing.provider !== provider ||
+          existing.subscriber_id !== subscriberId ||
+          existing.amount !== amount
+        ) {
+          return {
+            allowed: false,
+            reason: "ORDER_ID_CONFLICT",
+          };
+        }
+
+        return {
+          allowed: false,
+          reason: "ORDER_ALREADY_EXISTS",
+          status: existing.status,
+        };
+      }
+
+      return {
+        allowed: false,
+        reason: "PAYMENT_RESERVATION_CONFLICT",
+      };
+    }
+  };
+
+  // =====================================
+  // 4. Reserve final confirmation
   // =====================================
 
   const reserveConfirmation = async ({
     orderId,
+    claimId,
     provider,
     subscriberId,
     amount,
     receiptNumber,
     transactionId,
-    phone = null,
-    notes = "AeD",
   }) => {
 
     const values = [
       orderId,
+      claimId,
       provider,
       subscriberId,
       receiptNumber,
@@ -64,38 +174,60 @@ export function createMongoPaymentStore() {
     ];
 
     if (
-      !values.every(
-        (value) =>
-          typeof value === "string" &&
-          value.trim() &&
-          value === value.trim()
-      ) ||
+      !values.every(validString) ||
       !Number.isSafeInteger(amount) ||
-      amount <= 0
+      amount <= 0 ||
+      receiptNumber !== transactionId
     ) {
-      throw new Error("Invalid payment details");
+      throw new Error("Invalid confirmation details");
     }
 
     try {
-      await AutomationPayment.create({
-        order_id: orderId,
-        provider,
-        subscriber_id: subscriberId,
-        phone,
-        amount,
-        notes,
 
-        receipt_number: receiptNumber,
-        transaction_id: transactionId,
+      const result = await AutomationPayment.updateOne(
+        {
+          order_id: orderId,
 
-        status: "confirming",
-        stage: "confirmation",
-        started_at: new Date(),
-      });
+          claim_id: claimId,
+
+          provider,
+
+          subscriber_id: subscriberId,
+
+          amount,
+
+          status: "processing",
+        },
+        {
+          $set: {
+
+            receipt_number: receiptNumber,
+
+            transaction_id: transactionId,
+
+            status: "confirming",
+
+            stage: "confirmation",
+
+            reason: null,
+          },
+        },
+        {
+          runValidators: true,
+        }
+      );
+
+      if (result.modifiedCount !== 1) {
+
+        return {
+          allowed: false,
+          reason: "INVALID_PAYMENT_RESERVATION",
+        };
+      }
 
       console.log(
-        "[Mongo Payment Store] Payment reserved:",
-        orderId
+        "[Mongo Payment Store] Confirmation reserved:",
+        { orderId, provider }
       );
 
       return {
@@ -105,57 +237,58 @@ export function createMongoPaymentStore() {
 
     } catch (error) {
 
-      // Duplicate key error
       if (error.code !== 11000) {
         throw error;
       }
 
-      const existing = await getPayment(orderId);
-
-      if (!existing) {
-        return {
-          allowed: false,
-          reason: "PAYMENT_RESERVATION_CONFLICT",
-        };
-      }
-
-      if (
-        existing.provider !== provider ||
-        existing.subscriber_id !== subscriberId ||
-        existing.amount !== amount
-      ) {
-        return {
-          allowed: false,
-          reason: "ORDER_ID_CONFLICT",
-        };
-      }
-
       return {
         allowed: false,
-        reason: "ORDER_ALREADY_EXISTS",
-        status: existing.status,
+        reason: "DUPLICATE_TRANSACTION_REFERENCE",
       };
     }
   };
 
   // =====================================
-  // 4. Mark verification required
+  // 5. Mark verification required
   // =====================================
 
   const markVerificationRequired = async (
     orderId,
-    reason = "CONFIRMATION_NOT_VERIFIED"
+    reason,
+    claimId
   ) => {
+
+    if (
+      !validString(orderId) ||
+      !validString(claimId)
+    ) {
+      throw new Error("Invalid payment claim");
+    }
+
+    const safeReason =
+      typeof reason === "string" &&
+      /^[A-Z0-9_]{1,80}$/.test(reason)
+        ? reason
+        : "PAYMENT_NOT_VERIFIED";
 
     const result = await AutomationPayment.updateOne(
       {
         order_id: orderId,
-        status: "confirming",
+
+        claim_id: claimId,
+
+        status: {
+          $in: [
+            "processing",
+            "confirming",
+          ],
+        },
       },
       {
         $set: {
           status: "verification_required",
-          reason,
+
+          reason: safeReason,
         },
       },
       {
@@ -164,6 +297,20 @@ export function createMongoPaymentStore() {
     );
 
     if (result.modifiedCount !== 1) {
+
+      const existing = await AutomationPayment.findOne({
+        order_id: orderId,
+        claim_id: claimId,
+      }).lean();
+
+      // Already marked for verification
+
+      if (
+        existing?.status === "verification_required"
+      ) {
+        return existing;
+      }
+
       throw new Error("Invalid payment state");
     }
 
@@ -171,14 +318,25 @@ export function createMongoPaymentStore() {
   };
 
   // =====================================
-  // 5. Save successful payment
+  // 6. Save successful payment
   // =====================================
 
-  const markCompleted = async (orderId, receipt) => {
+  const markCompleted = async (
+    orderId,
+    receipt,
+    claimId
+  ) => {
 
     if (
+      !validString(claimId) ||
       receipt?.success !== true ||
-      receipt.status !== "completed"
+      receipt.status !== "completed" ||
+      !validString(receipt.provider) ||
+      !validString(receipt.subscriberId) ||
+      !validString(receipt.receiptNumber) ||
+      !validString(receipt.transactionId) ||
+      !Number.isSafeInteger(receipt.amount) ||
+      receipt.amount <= 0
     ) {
       throw new Error("Invalid payment receipt");
     }
@@ -186,19 +344,28 @@ export function createMongoPaymentStore() {
     const result = await AutomationPayment.updateOne(
       {
         order_id: orderId,
+
+        claim_id: claimId,
+
         status: "confirming",
 
         provider: receipt.provider,
+
         subscriber_id: receipt.subscriberId,
+
         amount: receipt.amount,
 
         receipt_number: receipt.receiptNumber,
+
         transaction_id: receipt.transactionId,
       },
       {
         $set: {
+
           status: "completed",
+
           stage: "completed",
+
           reason: null,
 
           record_number: receipt.recordNumber ?? null,
@@ -217,14 +384,17 @@ export function createMongoPaymentStore() {
 
     console.log(
       "[Mongo Payment Store] Completed:",
-      orderId
+      {
+        orderId,
+        provider: receipt.provider,
+      }
     );
 
     return getPayment(orderId);
   };
 
   // =====================================
-  // 6. Reconcile successful payment
+  // 7. Reconcile successful payment
   // =====================================
 
   const markReconciledCompleted = async (
@@ -235,8 +405,13 @@ export function createMongoPaymentStore() {
     if (
       receipt?.success !== true ||
       receipt.status !== "completed" ||
-      typeof receipt.recordNumber !== "string" ||
-      !receipt.recordNumber.trim()
+      !validString(receipt.provider) ||
+      !validString(receipt.subscriberId) ||
+      !validString(receipt.receiptNumber) ||
+      !validString(receipt.transactionId) ||
+      !validString(receipt.recordNumber) ||
+      !Number.isSafeInteger(receipt.amount) ||
+      receipt.amount <= 0
     ) {
       throw new Error("Invalid reconciled receipt");
     }
@@ -244,19 +419,26 @@ export function createMongoPaymentStore() {
     const result = await AutomationPayment.updateOne(
       {
         order_id: orderId,
+
         status: "verification_required",
 
         provider: receipt.provider,
+
         subscriber_id: receipt.subscriberId,
+
         amount: receipt.amount,
 
         receipt_number: receipt.receiptNumber,
+
         transaction_id: receipt.transactionId,
       },
       {
         $set: {
+
           status: "completed",
+
           stage: "reconciled",
+
           reason: null,
 
           record_number: receipt.recordNumber,
@@ -284,10 +466,17 @@ export function createMongoPaymentStore() {
 
   return {
     getPayment,
+
     getUnresolvedPayment,
+
+    reservePreparation,
+
     reserveConfirmation,
+
     markVerificationRequired,
+
     markCompleted,
+
     markReconciledCompleted,
   };
 }
