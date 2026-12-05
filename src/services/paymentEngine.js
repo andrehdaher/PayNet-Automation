@@ -1,9 +1,6 @@
 import { createMongoPaymentStore } from "./mongoPaymentStore.js";
 
-import {
-  getHttpSession,
-  removeHttpSession,
-} from "./sessionManager.js";
+import { getHttpSession, removeHttpSession } from "./sessionManager.js";
 
 import { getProvider } from "./providerManager.js";
 
@@ -13,29 +10,17 @@ import { normalizePhone } from "../utils/phoneUtils.js";
 
 const store = createMongoPaymentStore();
 
-export const executePayment = async ({
-  orderId,
-  provider,
-  phone,
-  amount,
-}) => {
-
+export const executePayment = async ({ orderId, provider, phone, amount }) => {
   // Validate payment data
-  if (
-    !orderId ||
-    !Number.isSafeInteger(amount) ||
-    amount <= 0
-  ) {
+  if (!orderId || !Number.isSafeInteger(amount) || amount <= 0) {
     throw new Error("Invalid payment data");
   }
 
   const paymentLabel = `[Payment ${JSON.stringify(orderId)}]`;
 
-  const logPayment = (step) =>
-    console.log(`${paymentLabel} ${step}`);
+  const logPayment = (step) => console.log(`${paymentLabel} ${step}`);
 
   const result = await enqueuePayment(provider, async () => {
-
     logPayment("started");
 
     let session;
@@ -43,7 +28,6 @@ export const executePayment = async ({
     let stage = "initialization";
 
     try {
-
       // =====================================
       // 1. Check existing order
       // =====================================
@@ -51,11 +35,7 @@ export const executePayment = async ({
       existing = await store.getPayment(orderId);
 
       if (existing) {
-
-        if (
-          existing.provider !== provider ||
-          existing.amount !== amount
-        ) {
+        if (existing.provider !== provider || existing.amount !== amount) {
           return {
             success: false,
             orderId,
@@ -84,19 +64,14 @@ export const executePayment = async ({
 
       try {
         normalizedPhone = normalizePhone(phone);
-
       } catch (error) {
-
         if (error.code === "INVALID_PHONE_FORMAT") {
-
           logPayment("invalid phone format");
 
           return {
             success: false,
             orderId,
-            status: existing
-              ? "verification_required"
-              : "manual_required",
+            status: existing ? "verification_required" : "manual_required",
             reason: "INVALID_PHONE_FORMAT",
           };
         }
@@ -118,10 +93,7 @@ export const executePayment = async ({
         throw new Error("Unsupported provider mode");
       }
 
-      session = await getHttpSession(
-        provider,
-        config.url
-      );
+      session = await getHttpSession(provider, config.url);
 
       // =====================================
       // 4. Login
@@ -141,10 +113,7 @@ export const executePayment = async ({
 
       stage = "search";
 
-      const searchResult = await adapter.http.search(
-        session,
-        phone
-      );
+      const searchResult = await adapter.http.search(session, phone);
 
       if (
         !searchResult?.success ||
@@ -153,9 +122,7 @@ export const executePayment = async ({
         return {
           success: false,
           orderId,
-          status: existing
-            ? "verification_required"
-            : "manual_required",
+          status: existing ? "verification_required" : "manual_required",
           reason: "SUBSCRIBER_SEARCH_FAILED",
         };
       }
@@ -169,9 +136,7 @@ export const executePayment = async ({
         return {
           success: false,
           orderId,
-          status: existing
-            ? "verification_required"
-            : "manual_required",
+          status: existing ? "verification_required" : "manual_required",
           reason: "PHONE_MISMATCH",
         };
       }
@@ -183,11 +148,7 @@ export const executePayment = async ({
       // =====================================
 
       if (existing) {
-
-        if (
-          existing.subscriber_id !==
-          subscriber.subscriberId
-        ) {
+        if (existing.subscriber_id !== subscriber.subscriberId) {
           return {
             success: false,
             orderId,
@@ -214,7 +175,7 @@ export const executePayment = async ({
 
       const unresolved = await store.getUnresolvedPayment(
         provider,
-        subscriber.subscriberId
+        subscriber.subscriberId,
       );
 
       if (unresolved) {
@@ -232,11 +193,7 @@ export const executePayment = async ({
 
       stage = "preparation";
 
-      const prepared = await adapter.http.prepare(
-        session,
-        subscriber,
-        amount
-      );
+      const prepared = await adapter.http.prepare(session, subscriber, amount);
 
       // =====================================
       // 9. Submit preparation
@@ -244,10 +201,7 @@ export const executePayment = async ({
 
       stage = "submit_preparation";
 
-      const confirmation = await adapter.http.submit(
-        session,
-        prepared
-      );
+      const confirmation = await adapter.http.submit(session, prepared);
 
       if (
         !confirmation?.success ||
@@ -299,10 +253,7 @@ export const executePayment = async ({
       // 11. Successful payment
       // =====================================
 
-      if (
-        result?.success === true &&
-        result.status === "completed"
-      ) {
+      if (result?.success === true && result.status === "completed") {
         return {
           success: true,
           orderId,
@@ -321,14 +272,11 @@ export const executePayment = async ({
         success: false,
         orderId,
         status: "verification_required",
-        reason:
-          /^[A-Z0-9_]{1,80}$/.test(result?.reason || "")
-            ? result.reason
-            : "CONFIRMATION_NOT_VERIFIED",
+        reason: /^[A-Z0-9_]{1,80}$/.test(result?.reason || "")
+          ? result.reason
+          : "CONFIRMATION_NOT_VERIFIED",
       };
-
     } catch (error) {
-
       console.error("[Payment Engine] Failed:", {
         orderId,
         provider,
@@ -349,26 +297,18 @@ export const executePayment = async ({
       return {
         success: false,
         orderId,
-        status: uncertain
-          ? "verification_required"
-          : "manual_required",
+        status: uncertain ? "verification_required" : "manual_required",
         reason: `FAILED_AT_${stage.toUpperCase()}`,
       };
-
     } finally {
-
       if (session) {
-        await removeHttpSession(provider)
-          .catch(() => {});
+        await removeHttpSession(provider).catch(() => {});
       }
-
     }
   });
 
   logPayment(
-    `finished: ${result.status}${
-      result.reason ? ` (${result.reason})` : ""
-    }`
+    `finished: ${result.status}${result.reason ? ` (${result.reason})` : ""}`,
   );
 
   return result;
@@ -379,7 +319,6 @@ export const executePayment = async ({
 // =============================================
 
 export const getPaymentStatus = async (orderId) => {
-
   const payment = await store.getPayment(orderId);
 
   if (!payment) {

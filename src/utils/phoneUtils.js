@@ -4,7 +4,7 @@ export const normalizePhone = (phone) => {
     .replace(/[\s-]/g, "");
 
   // Remove phone prefix
-  value = value.replace(/^(013|13)(?=\d{7}$)/, "");
+  value = value.replace(/^(013|13|33|033)(?=\d{7}$)/, "");
 
   // Validate phone number
   if (!/^\d{7}$/.test(value)) {

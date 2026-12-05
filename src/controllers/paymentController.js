@@ -1,16 +1,8 @@
-import {
-  executePayment,
-  getPaymentStatus,
-} from "../services/paymentEngine.js";
+import { executePayment, getPaymentStatus } from "../services/paymentEngine.js";
 
 export const processPayment = async (req, res) => {
   try {
-    const {
-      orderId,
-      provider,
-      phone,
-      amount,
-    } = req.body ?? {};
+    const { orderId, provider, phone, amount } = req.body ?? {};
 
     if (
       typeof orderId !== "string" ||
@@ -37,9 +29,7 @@ export const processPayment = async (req, res) => {
     });
 
     return res.status(200).json(result);
-
   } catch (error) {
-
     console.error("[Payment Controller] Failed:", {
       orderId: req.body?.orderId,
       errorName: error.name,
@@ -56,14 +46,10 @@ export const processPayment = async (req, res) => {
 
 export const paymentStatus = async (req, res) => {
   try {
-    const result = await getPaymentStatus(
-      req.params.orderId
-    );
+    const result = await getPaymentStatus(req.params.orderId);
 
     return res.json(result);
-
   } catch (error) {
-
     console.error("[Payment Status] Failed:", {
       orderId: req.params.orderId,
       errorName: error.name,
