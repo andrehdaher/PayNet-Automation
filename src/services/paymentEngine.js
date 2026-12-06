@@ -1,9 +1,6 @@
 import { createMongoPaymentStore } from "./mongoPaymentStore.js";
 
-import {
-  getHttpSession,
-  removeHttpSession,
-} from "./sessionManager.js";
+import { getHttpSession, removeHttpSession } from "./sessionManager.js";
 
 import { getProvider } from "./providerManager.js";
 
@@ -55,7 +52,6 @@ export const executePayment = async ({
   });
 
   const result = await enqueuePayment(provider, async () => {
-
     logPayment("started");
 
     let session;
@@ -138,9 +134,7 @@ export const executePayment = async ({
       try {
 
         normalizedPhone = normalizePhone(phone);
-
       } catch (error) {
-
         if (error.code === "INVALID_PHONE_FORMAT") {
 
           return failure(
@@ -588,7 +582,6 @@ if (
       return await requireVerification(reason);
 
     } catch (error) {
-
       console.error("[Payment Engine] Failed:", {
         orderId,
         provider,
@@ -661,7 +654,6 @@ if (
 // =============================================
 
 export const getPaymentStatus = async (orderId) => {
-
   const payment = await store.getPayment(orderId);
 
   if (!payment) {

@@ -128,9 +128,7 @@ export const processPayment = async (req, res) => {
     }
 
     return res.status(200).json(result);
-
   } catch (error) {
-
     console.error("[Payment Controller] Failed:", {
       orderId: isValidOrderId(orderId)
         ? orderId
@@ -182,7 +180,6 @@ export const paymentStatus = async (req, res) => {
     return res.status(200).json(result);
 
   } catch (error) {
-
     console.error("[Payment Status] Failed:", {
       orderId,
       errorName: error.name,
