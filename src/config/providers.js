@@ -54,5 +54,5 @@ export const providers = Object.freeze({
   line: createProvider("line", "Line"), 
 
   scsnet: createProvider("scsnet", "SCSNet"),
-
+view: createProvider("view", "View", "view"), 
 });

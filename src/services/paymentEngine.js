@@ -163,6 +163,7 @@ export const executePayment = async ({
       stage = "provider_selection";
 
       const { config, adapter } = getProvider(provider);
+      const isDirectPayment = config.adapter === "view";
 
       if (
         config.id !== provider ||
@@ -213,11 +214,11 @@ export const executePayment = async ({
       // =====================================
 
       stage = "search";
-
-      const searchResult = await adapter.http.search(
-        session,
-        normalizedPhone
-      );
+const searchResult = await adapter.http.search(
+    session,
+    normalizedPhone,
+    config
+);
 
       if (searchResult?.provider !== provider) {
         return failure(
@@ -266,11 +267,19 @@ export const executePayment = async ({
       }
 
       if (
-        typeof subscriber?.subscriberId !== "string" ||
-        !/^\d+$/.test(subscriber.subscriberId) ||
-        !subscriber.paymentPath ||
-        subscriberPhone !== normalizedPhone
-      ) {
+    typeof subscriber?.subscriberId !== "string" ||
+    !/^\d+$/.test(subscriber.subscriberId) ||
+    (!isDirectPayment && !subscriber.paymentPath) ||
+    (
+        isDirectPayment &&
+        (
+            typeof subscriber.username !== "string" ||
+            !subscriber.username.trim()
+        )
+    ) ||
+    subscriberPhone !== normalizedPhone
+)
+ {
         return failure(
           existing
             ? "verification_required"
@@ -315,6 +324,12 @@ export const executePayment = async ({
 
           recordNumber:
             existing.record_number ?? null,
+
+          referenceType:
+            existing.reference_type ?? "provider",
+
+          verificationMethod:
+            existing.verification_method ?? null,
         };
       }
 
@@ -346,7 +361,8 @@ export const executePayment = async ({
       const prepared = await adapter.http.prepare(
         session,
         subscriber,
-        amount
+        amount,
+        config
       );
 
       if (prepared?.provider !== provider) {
@@ -418,7 +434,8 @@ export const executePayment = async ({
 
       const confirmation = await adapter.http.submit(
         session,
-        prepared
+        prepared,
+        orderId
       );
 
       if (confirmation?.provider !== provider) {
@@ -449,7 +466,14 @@ export const executePayment = async ({
         !confirmation.receiptNumber.trim() ||
         typeof confirmation.transactionId !== "string" ||
         !confirmation.transactionId.trim() ||
-        confirmation.receiptNumber !== confirmation.transactionId
+        confirmation.receiptNumber !== confirmation.transactionId||
+(
+    isDirectPayment &&
+    (
+        confirmation.referenceType !== "internal" ||
+        confirmation.receiptNumber !== `VIEW-${orderId}`
+    )
+)
       ) {
 
         return await requireVerification(
@@ -476,6 +500,28 @@ export const executePayment = async ({
         confirmation,
       });
 
+      // Handle confirmed insufficient balance
+
+if (
+    provider === "view" &&
+    result?.success === false &&
+    result.provider === provider &&
+    result.orderId === orderId &&
+    result.status === "manual_required" &&
+    result.reason === "INSUFFICIENT_PROVIDER_BALANCE"
+) {
+
+    logPayment(
+        "Insufficient provider balance - manual payment required"
+    );
+
+    return failure(
+        "manual_required",
+        result.reason
+    );
+}
+
+
       // =====================================
       // 12. Validate completed payment
       // =====================================
@@ -491,7 +537,14 @@ export const executePayment = async ({
           result.amount !== amount ||
           result.subscriberId !== subscriber.subscriberId ||
           result.receiptNumber !== confirmation.receiptNumber ||
-          result.transactionId !== confirmation.transactionId
+          result.transactionId !== confirmation.transactionId||
+(
+    isDirectPayment &&
+    (
+        result.referenceType !== "internal" ||
+        result.verificationMethod !== "provider_response"
+    )
+)
         ) {
 
           return await requireVerification(
@@ -513,6 +566,12 @@ export const executePayment = async ({
 
           recordNumber:
             result.recordNumber ?? null,
+
+          referenceType:
+            result.referenceType ?? "provider",
+
+          verificationMethod:
+            result.verificationMethod ?? null,
         };
       }
 
@@ -616,6 +675,8 @@ export const getPaymentStatus = async (orderId) => {
     orderId,
     provider: payment.provider,
     status: payment.status,
+    stage: payment.stage,
+    reason: payment.reason ?? null,
     amount: payment.amount,
 
     receiptNumber:
@@ -623,5 +684,11 @@ export const getPaymentStatus = async (orderId) => {
 
     recordNumber:
       payment.record_number ?? null,
+      referenceType:
+    payment.reference_type ?? "provider",
+
+verificationMethod:
+    payment.verification_method ?? null,
+      
   };
 };

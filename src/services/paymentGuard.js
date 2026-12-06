@@ -66,6 +66,17 @@ export const confirmWithGuard = async ({
   ) {
     throw new Error("Invalid transaction reference");
   }
+  const isInternalReference = provider === "view";
+
+if (
+    isInternalReference &&
+    (
+        confirmation.receiptNumber !== `VIEW-${orderId}` ||
+        confirmation.referenceType !== "internal"
+    )
+) {
+    throw new Error("Invalid VIEW internal reference");
+}
 
   if (typeof sendAndVerify !== "function") {
     throw new Error("Invalid confirmation handler");
@@ -128,26 +139,76 @@ export const confirmWithGuard = async ({
     // ========================================
 
     const result = await sendAndVerify();
+    // Handle confirmed provider rejection
+
+if (
+    provider === "view" &&
+    result?.success === false &&
+    result.provider === provider &&
+    result.status === "manual_required" &&
+    result.reason === "INSUFFICIENT_PROVIDER_BALANCE"
+) {
+
+    stage = "SAVE_MANUAL_REQUIRED";
+
+    await store.markManualRequired({
+        orderId,
+
+        claimId,
+
+        provider,
+
+        subscriberId: expected.subscriberId,
+
+        amount: expected.amount,
+
+        reason: result.reason,
+    });
+
+    console.warn(
+        "[Payment Guard] Insufficient provider balance:",
+        {
+            orderId,
+            provider,
+        }
+    );
+
+    return {
+        success: false,
+
+        orderId,
+
+        provider,
+
+        status: "manual_required",
+
+        reason: result.reason,
+    };
+}
 
     // ========================================
     // 5. Validate financial result
     // ========================================
 
     stage = "VALIDATE_RECEIPT";
-
-    if (
-      result?.success !== true ||
-      result.status !== "completed" ||
-      result.provider !== expected.provider ||
-      result.subscriberId !== expected.subscriberId ||
-      result.amount !== expected.amount ||
-      result.receiptNumber !== expected.receiptNumber ||
-      result.transactionId !== expected.transactionId
-    ) {
-      throw new Error("Invalid verified payment result");
-    }
-
-    // ========================================
+if (
+    result?.success !== true ||
+    result.status !== "completed" ||
+    result.provider !== expected.provider ||
+    result.subscriberId !== expected.subscriberId ||
+    result.amount !== expected.amount ||
+    result.receiptNumber !== expected.receiptNumber ||
+    result.transactionId !== expected.transactionId ||
+    (
+        isInternalReference &&
+        (
+            result.referenceType !== "internal" ||
+            result.verificationMethod !== "provider_response"
+        )
+    )
+) {
+    throw new Error("Invalid verified payment result");
+}    // ========================================
     // 6. Save completed payment
     // ========================================
 

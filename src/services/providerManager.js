@@ -1,5 +1,5 @@
 import { providers } from "../config/providers.js";
-
+import { viewProvider } from "../providers/view/index.js";
 import {
   ispcareProvider,
 } from "../providers/ispcare/index.js";
@@ -10,8 +10,8 @@ import {
 
 const adapters = new Map([
   ["ispcare", ispcareProvider],
+  ["view", viewProvider],
 ]);
-
 // ==========================================
 // Get provider
 // ==========================================

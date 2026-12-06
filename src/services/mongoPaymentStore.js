@@ -181,6 +181,18 @@ export function createMongoPaymentStore() {
     ) {
       throw new Error("Invalid confirmation details");
     }
+    const isInternalReference = provider === "view";
+
+if (
+    isInternalReference &&
+    receiptNumber !== `VIEW-${orderId}`
+) {
+    throw new Error("Invalid VIEW internal reference");
+}
+
+const referenceType = isInternalReference
+    ? "internal"
+    : "provider";
 
     try {
 
@@ -204,6 +216,10 @@ export function createMongoPaymentStore() {
             receipt_number: receiptNumber,
 
             transaction_id: transactionId,
+
+
+            reference_type: referenceType,
+
 
             status: "confirming",
 
@@ -341,6 +357,26 @@ export function createMongoPaymentStore() {
       throw new Error("Invalid payment receipt");
     }
 
+    const isInternalReference =
+    receipt.provider === "view";
+
+if (
+    isInternalReference &&
+    (
+        receipt.receiptNumber !== `VIEW-${orderId}` ||
+        receipt.transactionId !== `VIEW-${orderId}` ||
+        receipt.referenceType !== "internal" ||
+        receipt.verificationMethod !== "provider_response"
+    )
+) {
+    throw new Error("Invalid VIEW payment result");
+}
+
+const verificationMethod = isInternalReference
+    ? "provider_response"
+    : "provider_receipt";
+
+
     const result = await AutomationPayment.updateOne(
       {
         order_id: orderId,
@@ -358,6 +394,9 @@ export function createMongoPaymentStore() {
         receipt_number: receipt.receiptNumber,
 
         transaction_id: receipt.transactionId,
+        ...(isInternalReference
+    ? { reference_type: "internal" }
+    : {}),
       },
       {
         $set: {
@@ -367,6 +406,8 @@ export function createMongoPaymentStore() {
           stage: "completed",
 
           reason: null,
+              verification_method: verificationMethod,
+
 
           record_number: receipt.recordNumber ?? null,
 
@@ -459,6 +500,74 @@ export function createMongoPaymentStore() {
 
     return getPayment(orderId);
   };
+const markManualRequired = async ({
+    orderId,
+    claimId,
+    provider,
+    subscriberId,
+    amount,
+    reason,
+}) => {
+
+    if (
+        ![orderId, claimId, subscriberId].every(validString) ||
+        provider !== "view" ||
+        reason !== "INSUFFICIENT_PROVIDER_BALANCE" ||
+        !Number.isSafeInteger(amount) ||
+        amount <= 0
+    ) {
+        throw new Error("Invalid manual payment transition");
+    }
+
+    const result = await AutomationPayment.updateOne(
+        {
+            order_id: orderId,
+
+            claim_id: claimId,
+
+            provider,
+
+            subscriber_id: subscriberId,
+
+            amount,
+
+            status: "confirming",
+
+            reference_type: "internal",
+
+            receipt_number: `VIEW-${orderId}`,
+
+            transaction_id: `VIEW-${orderId}`,
+        },
+        {
+            $set: {
+                status: "manual_required",
+
+                stage: "provider_rejected",
+
+                reason,
+            },
+        },
+        {
+            runValidators: true,
+        }
+    );
+
+    if (result.modifiedCount !== 1) {
+        throw new Error(
+            "Cannot save manual payment status"
+        );
+    }
+
+    console.log(
+        "[Mongo Payment Store] Manual payment required:",
+        {
+            orderId,
+            provider,
+            reason,
+        }
+    );
+};
 
   // =====================================
   // Export methods
@@ -476,7 +585,7 @@ export function createMongoPaymentStore() {
     markVerificationRequired,
 
     markCompleted,
-
     markReconciledCompleted,
+    markManualRequired,
   };
 }

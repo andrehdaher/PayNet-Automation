@@ -748,6 +748,10 @@ export const submitHttpPayment = async (
     throw new Error("Payment amount mismatch");
   }
 
+  let diagnosticStage = "send_preparation";
+  let httpStatus = null;
+  let flashMessages = [];
+
   try {
 
     // Prevent reuse of prepared request
@@ -772,15 +776,24 @@ export const submitHttpPayment = async (
       }
     );
 
+    httpStatus = response.status();
+
     if (!response.ok()) {
       throw new Error(
-        `Preparation HTTP error: ${response.status()}`
+        `Preparation HTTP error: ${httpStatus}`
       );
     }
 
     const html = await response.text();
 
     const $ = parseHtml(html);
+
+    diagnosticStage = "inspect_preparation_response";
+    flashMessages = $("#ispcare-flash .ispcare-flash__item")
+      .map((index, element) => $(element).text().replace(/\s+/g, " ").trim())
+      .get()
+      .map((message) => message.replace(/\d/g, "#").slice(0, 160))
+      .slice(0, 3);
 
     // Check session expiration
 
@@ -790,6 +803,8 @@ export const submitHttpPayment = async (
 
       throw new Error(`${provider} session expired`);
     }
+
+    diagnosticStage = "validate_preparation_response";
 
     // Validate financial confirmation
 
@@ -801,6 +816,8 @@ export const submitHttpPayment = async (
 
       provider,
     };
+
+    diagnosticStage = "build_confirmation_request";
 
     // Build final confirmation request
 
@@ -822,23 +839,28 @@ export const submitHttpPayment = async (
     return confirmation;
 
   } catch (error) {
+    const knownError = /^(Confirmation form not found|Unexpected confirmation action|Confirmation subscriber mismatch|Confirmation amount mismatch|Missing receipt information|Confirmation button not found|Unexpected payment fee|Payment total mismatch|Invalid financial value|Invalid confirmation URL|Invalid confirmation method|Unexpected button overrides|Invalid confirmation button name|Invalid final payment action|Cannot verify financial field:|Invalid confirmation field:|Preparation HTTP error:)/;
+    const safeMessage = knownError.test(error.message ?? "")
+      ? error.message.replace(/\d/g, "#").slice(0, 160)
+      : null;
 
-      console.error(
-    `[${provider}] Preparation verification failed:`,
-    {
+    console.error(`[${provider}] Preparation verification failed:`, {
+      diagnosticStage,
+      httpStatus,
       errorName: error.name,
       errorCode: error.code,
-    }
-  );
+      safeMessage,
+      flashMessages,
+    });
 
-  return {
-    success: false,
-    status: "verification_required",
-    provider,
-    subscriberId: preparedPayment.subscriberId,
-    amount: preparedPayment.amount,
-    reason: "PREPARATION_NOT_VERIFIED",
-  };
+    return {
+      success: false,
+      status: "verification_required",
+      provider,
+      subscriberId: preparedPayment.subscriberId,
+      amount: preparedPayment.amount,
+      reason: "PREPARATION_NOT_VERIFIED",
+    };
   }
 };
 

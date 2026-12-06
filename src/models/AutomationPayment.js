@@ -49,6 +49,20 @@ claim_id: {
       type: String,
       default: null,
     },
+    reference_type: {
+    type: String,
+    enum: ["provider", "internal"],
+    default: "provider",
+},
+
+verification_method: {
+    type: String,
+    enum: [
+        "provider_receipt",
+        "provider_response",
+    ],
+    default: null,
+},
 
     record_number: {
       type: String,
