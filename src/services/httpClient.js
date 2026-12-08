@@ -1,17 +1,26 @@
+
 import { request } from "playwright";
 import { env } from "../config/env.js";
 
-// One isolated cookie jar per provider account.
-export async function createHttpClient(baseURL) {
-
+export async function createHttpClient(
+  baseURL,
+  { allowInsecureHttp = false } = {}
+) {
   const url = new URL(baseURL);
 
+  const isHttps = url.protocol === "https:";
+
+  const isAllowedHttp =
+    allowInsecureHttp &&
+    url.protocol === "http:" &&
+    url.origin === "http://sp.sawaisp.sy";
+
   if (
-    url.protocol !== "https:" ||
+    (!isHttps && !isAllowedHttp) ||
     url.username ||
     url.password
   ) {
-    throw new Error("A valid HTTPS provider URL is required");
+    throw new Error("Invalid provider URL");
   }
 
   const origin = url.origin;
@@ -21,7 +30,6 @@ export async function createHttpClient(baseURL) {
 
     timeout: env.httpTimeout,
 
-    // Disable SSL certificate verification
     ignoreHTTPSErrors: true,
 
     extraHTTPHeaders: {
@@ -30,7 +38,6 @@ export async function createHttpClient(baseURL) {
   });
 
   function resolve(path) {
-
     const target = new URL(path, origin);
 
     if (
@@ -45,11 +52,9 @@ export async function createHttpClient(baseURL) {
   }
 
   return {
-
     get: (path, options = {}) =>
       context.get(resolve(path), {
         ...options,
-        ignoreHTTPSErrors: true,
         maxRedirects: 0,
         maxRetries: 0,
       }),
@@ -57,13 +62,10 @@ export async function createHttpClient(baseURL) {
     post: (path, options = {}) =>
       context.post(resolve(path), {
         ...options,
-        ignoreHTTPSErrors: true,
         maxRedirects: 0,
         maxRetries: 0,
       }),
-      
 
     dispose: () => context.dispose(),
-
   };
 }

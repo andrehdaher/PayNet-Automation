@@ -1,3 +1,4 @@
+
 import { createHttpClient } from "./httpClient.js";
 
 const sessions = new Map();
@@ -6,11 +7,19 @@ const sessions = new Map();
 // Get or create HTTP session
 // ==========================================
 
-export async function getHttpSession(key, url) {
+export async function getHttpSession(
+  key,
+  url,
+  options = {}
+) {
 
   if (!key || !url) {
     throw new Error("Invalid session configuration");
   }
+
+  const allowInsecureHttp =
+    key === "sawa" &&
+    options.allowInsecureHttp === true;
 
   const existing = sessions.get(key);
 
@@ -18,8 +27,11 @@ export async function getHttpSession(key, url) {
 
   if (existing) {
 
-    if (existing.url !== url) {
-      throw new Error(`Session URL mismatch: ${key}`);
+    if (
+      existing.url !== url ||
+      existing.allowInsecureHttp !== allowInsecureHttp
+    ) {
+      throw new Error(`Session configuration mismatch: ${key}`);
     }
 
     return existing.pending;
@@ -27,17 +39,22 @@ export async function getHttpSession(key, url) {
 
   // Create independent HTTP client
 
-  const pending = createHttpClient(url).then(
-    (client) => ({
-      provider: key,
-      url,
-      client,
-      authenticated: false,
-    })
-  );
+  const pending = createHttpClient(url, {
+    allowInsecureHttp,
+  }).then((client) => ({
+
+    provider: key,
+
+    url,
+
+    client,
+
+    authenticated: false,
+  }));
 
   const entry = {
     url,
+    allowInsecureHttp,
     pending,
   };
 
@@ -46,6 +63,7 @@ export async function getHttpSession(key, url) {
   // Remove failed session initialization
 
   pending.catch(() => {
+
     if (sessions.get(key) === entry) {
       sessions.delete(key);
     }
@@ -66,7 +84,8 @@ export async function removeHttpSession(key) {
 
   if (!entry) return;
 
-  const session = await entry.pending.catch(() => null);
+  const session =
+    await entry.pending.catch(() => null);
 
   if (session) {
     await session.client.dispose();

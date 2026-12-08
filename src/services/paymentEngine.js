@@ -8,13 +8,29 @@ import { enqueuePayment } from "./paymentQueue.js";
 
 import { normalizePhone } from "../utils/phoneUtils.js";
 
-const store = createMongoPaymentStore();
+const defaultDependencies = Object.freeze({
+  getHttpSession,
+  removeHttpSession,
+  getProvider,
+  enqueuePayment,
+});
+
+// Dependency injection for isolated integration tests.
+// Production exports below continue to use the real services.
+export function createPaymentEngine(overrides = {}) {
+  const {
+    store = createMongoPaymentStore(),
+    getHttpSession,
+    removeHttpSession,
+    getProvider,
+    enqueuePayment,
+  } = { ...defaultDependencies, ...overrides };
 
 // =============================================
 // Execute payment
 // =============================================
 
-export const executePayment = async ({
+const executePayment = async ({
   orderId,
   provider,
   phone,
@@ -157,8 +173,11 @@ export const executePayment = async ({
       stage = "provider_selection";
 
       const { config, adapter } = getProvider(provider);
-      const isDirectPayment = config.adapter === "view";
+const isView = config.adapter === "view";
 
+const isSawa = config.adapter === "sawa";
+
+const isDirectPayment = isView || isSawa;
       if (
         config.id !== provider ||
         config.mode !== "http"
@@ -166,11 +185,14 @@ export const executePayment = async ({
         throw new Error("Invalid provider configuration");
       }
 
-      session = await getHttpSession(
-        config.id,
-        config.url
-      );
-
+session = await getHttpSession(
+  config.id,
+  config.url,
+  {
+    allowInsecureHttp:
+      config.allowInsecureHttp === true,
+  }
+);
       if (
         session.provider !== provider ||
         session.url !== config.url
@@ -260,28 +282,50 @@ const searchResult = await adapter.http.search(
         );
       }
 
-      if (
-    typeof subscriber?.subscriberId !== "string" ||
-    !/^\d+$/.test(subscriber.subscriberId) ||
-    (!isDirectPayment && !subscriber.paymentPath) ||
-    (
-        isDirectPayment &&
-        (
-            typeof subscriber.username !== "string" ||
-            !subscriber.username.trim()
-        )
-    ) ||
-    subscriberPhone !== normalizedPhone
-)
- {
-        return failure(
-          existing
-            ? "verification_required"
-            : "manual_required",
 
-          "PHONE_MISMATCH"
-        );
-      }
+if (
+  typeof subscriber?.subscriberId !== "string" ||
+
+  !/^\d+$/.test(subscriber.subscriberId) ||
+
+  (!isDirectPayment && !subscriber.paymentPath) ||
+
+  (
+    isView &&
+    (
+      typeof subscriber.username !== "string" ||
+      !subscriber.username.trim()
+    )
+  ) ||
+
+(
+  isSawa &&
+  (
+    subscriber.requestedPhone !== subscriber.subscriberId ||
+
+    subscriber.requestedPhone !== `13${normalizedPhone}` ||
+
+    (
+      subscriber.identityVerified !== true &&
+      !(
+        config.allowPhoneLookupPayment === true &&
+        subscriber.phoneLookupVerified === true
+      )
+    )
+  )
+) ||
+
+  subscriberPhone !== normalizedPhone
+) {
+
+  return failure(
+    existing
+      ? "verification_required"
+      : "manual_required",
+
+    "SUBSCRIBER_NOT_VERIFIED"
+  );
+}
 
       logPayment("subscriber verified");
 
@@ -429,7 +473,8 @@ const searchResult = await adapter.http.search(
       const confirmation = await adapter.http.submit(
         session,
         prepared,
-        orderId
+        orderId,
+        config
       );
 
       if (confirmation?.provider !== provider) {
@@ -462,11 +507,13 @@ const searchResult = await adapter.http.search(
         !confirmation.transactionId.trim() ||
         confirmation.receiptNumber !== confirmation.transactionId||
 (
-    isDirectPayment &&
-    (
-        confirmation.referenceType !== "internal" ||
-        confirmation.receiptNumber !== `VIEW-${orderId}`
-    )
+  isDirectPayment &&
+  (
+    confirmation.referenceType !== "internal" ||
+
+    confirmation.receiptNumber !==
+      `${provider.toUpperCase()}-${orderId}`
+  )
 )
       ) {
 
@@ -485,14 +532,170 @@ const searchResult = await adapter.http.search(
 
       logPayment("final confirmation started");
 
-      const result = await adapter.http.confirm({
-        session,
-        store,
-        orderId,
-        claimId,
-        subscriber,
-        confirmation,
-      });
+
+let paymentRequestSent = false;
+
+// =====================================
+// SAWA financial request handler
+// =====================================
+
+const sendPayment = async (path, options = {}) => {
+
+  if (
+    !isSawa ||
+    session.provider !== "sawa" ||
+    session.authenticated !== true
+  ) {
+    throw new Error("Invalid SAWA payment session");
+  }
+
+  if (path !== "/charge_balance_to_customer") {
+    throw new Error("Invalid SAWA payment destination");
+  }
+
+  if (paymentRequestSent) {
+    throw new Error("Duplicate SAWA payment request");
+  }
+
+  const form = options.form;
+
+  if (
+    !form ||
+    form.phone_number !== normalizedPhone ||
+    form.city_code !== "13" ||
+    form.amount !== String(amount) ||
+    form.amount_raw !== String(amount) ||
+    form.amount_confirmation !== String(amount) ||
+    form.amount_confirmation_raw !== String(amount) ||
+    typeof form._token !== "string" ||
+    !form._token.trim()
+  ) {
+    throw new Error("SAWA payment payload mismatch");
+  }
+
+  paymentRequestSent = true;
+
+  return session.client.post(path, {
+    form,
+    maxRedirects: 0,
+    maxRetries: 0,
+  });
+};
+
+// =====================================
+// Confirm financial payment
+// =====================================
+
+const result = await adapter.http.confirm({
+
+  session,
+
+  config,
+
+  store,
+
+  orderId,
+
+  claimId,
+
+  subscriber,
+
+  confirmation,
+
+  ...(isSawa ? { sendPayment } : {}),
+});
+
+
+
+// =====================================
+// Handle SAWA provider acceptance
+// =====================================
+
+if (
+  isSawa &&
+  result?.success === true &&
+  result.status === "payment_accepted"
+) {
+
+  if (
+    result.provider !== provider ||
+    result.orderId !== orderId ||
+    result.amount !== amount ||
+    result.subscriberId !== subscriber.subscriberId ||
+    result.receiptNumber !== confirmation.receiptNumber ||
+    result.transactionId !== confirmation.transactionId ||
+    result.referenceType !== "internal" ||
+    result.verificationMethod !== "provider_response" ||
+    result.providerAcceptanceOnly !== true
+  ) {
+
+    return await requireVerification(
+      "SAWA_ACCEPTANCE_MISMATCH"
+    );
+  }
+
+  logPayment("SAWA payment accepted by provider");
+
+  return {
+
+    success: false,
+
+    orderId,
+
+    provider,
+
+    status: "verification_required",
+
+    reason: "PROVIDER_ACCEPTED_PENDING",
+
+    amount,
+
+    subscriberId: subscriber.subscriberId,
+
+    receiptNumber: result.receiptNumber,
+
+    referenceType: "internal",
+
+    verificationMethod: "provider_response",
+
+    providerAccepted: true,
+
+    providerAcceptanceOnly: true,
+  };
+
+}
+
+
+// ==========================================
+// Handle SAWA restricted payment
+// ==========================================
+
+if (
+    isSawa &&
+    result?.success === false &&
+    result.provider === provider &&
+    result.orderId === orderId &&
+    result.status === "manual_required" &&
+    result.reason === "PROVIDER_RETRY_RESTRICTED" &&
+    result.providerRejected === true
+) {
+
+    logPayment(
+        "SAWA rejected payment - manual payment required"
+    );
+
+    return {
+        ...failure(
+            "manual_required",
+            result.reason
+        ),
+
+        providerRejected: true,
+    };
+}
+
+
+
 
       // Handle confirmed insufficient balance
 
@@ -516,6 +719,17 @@ if (
 }
 
 
+if (
+  isSawa &&
+  result?.status === "completed"
+) {
+  return await requireVerification(
+    "UNEXPECTED_SAWA_COMPLETED_STATUS"
+  );
+}
+
+
+
       // =====================================
       // 12. Validate completed payment
       // =====================================
@@ -533,7 +747,7 @@ if (
           result.receiptNumber !== confirmation.receiptNumber ||
           result.transactionId !== confirmation.transactionId||
 (
-    isDirectPayment &&
+    isView &&
     (
         result.referenceType !== "internal" ||
         result.verificationMethod !== "provider_response"
@@ -582,13 +796,14 @@ if (
       return await requireVerification(reason);
 
     } catch (error) {
-      console.error("[Payment Engine] Failed:", {
-        orderId,
-        provider,
-        stage,
-        errorName: error.name,
-        errorCode: error.code,
-      });
+console.error("[Payment Engine] Failed:", {
+  orderId,
+  provider,
+  stage,
+  errorName: error.name,
+  errorMessage: error.message,
+  errorCode: error.code,
+});
 
       const reason =
         `FAILED_AT_${stage.toUpperCase()}`;
@@ -653,7 +868,7 @@ if (
 // Read payment status
 // =============================================
 
-export const getPaymentStatus = async (orderId) => {
+const getPaymentStatus = async (orderId) => {
   const payment = await store.getPayment(orderId);
 
   if (!payment) {
@@ -684,3 +899,8 @@ verificationMethod:
       
   };
 };
+
+  return { executePayment, getPaymentStatus };
+}
+
+export const { executePayment, getPaymentStatus } = createPaymentEngine();

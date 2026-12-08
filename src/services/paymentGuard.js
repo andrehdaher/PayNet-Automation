@@ -66,17 +66,24 @@ export const confirmWithGuard = async ({
   ) {
     throw new Error("Invalid transaction reference");
   }
-  const isInternalReference = provider === "view";
 
-if (
+  // ==========================================
+  // Validate internal references
+  // ==========================================
+
+  const isInternalReference =
+    ["view", "sawa"].includes(provider);
+
+  if (
     isInternalReference &&
     (
-        confirmation.receiptNumber !== `VIEW-${orderId}` ||
-        confirmation.referenceType !== "internal"
+      confirmation.receiptNumber !==
+        `${provider.toUpperCase()}-${orderId}` ||
+      confirmation.referenceType !== "internal"
     )
-) {
-    throw new Error("Invalid VIEW internal reference");
-}
+  ) {
+    throw new Error("Invalid internal reference");
+  }
 
   if (typeof sendAndVerify !== "function") {
     throw new Error("Invalid confirmation handler");
@@ -116,10 +123,8 @@ if (
       status: "blocked",
       provider,
       orderId,
-
       reason:
         reservation?.reason || "RESERVATION_NOT_ALLOWED",
-
       existingStatus:
         reservation?.status ?? null,
     };
@@ -139,77 +144,170 @@ if (
     // ========================================
 
     const result = await sendAndVerify();
-    // Handle confirmed provider rejection
+
+    // ========================================
+    // 5. Handle SAWA payment acceptance
+    // ========================================
+
+    if (
+      provider === "sawa" &&
+      result?.success === true &&
+      result.status === "payment_accepted"
+    ) {
+
+      stage = "VALIDATE_ACCEPTANCE";
+
+      if (
+        result.provider !== expected.provider ||
+        result.subscriberId !== expected.subscriberId ||
+        result.amount !== expected.amount ||
+        result.receiptNumber !== expected.receiptNumber ||
+        result.transactionId !== expected.transactionId ||
+        result.referenceType !== "internal" ||
+        result.verificationMethod !== "provider_response" ||
+        result.providerAcceptanceOnly !== true
+      ) {
+        throw new Error("Invalid SAWA acceptance result");
+      }
+
+      stage = "SAVE_ACCEPTANCE";
+
+      await store.markProviderAccepted({
+        orderId,
+        claimId,
+        ...expected,
+      });
+
+      console.log("[Payment Guard] SAWA payment accepted:", {
+        orderId,
+        provider,
+      });
+
+      return {
+        ...result,
+        orderId,
+        provider,
+      };
+    }
+
+// ==========================================
+// Handle SAWA restricted payment
+// ==========================================
 
 if (
-    provider === "view" &&
+    provider === "sawa" &&
     result?.success === false &&
     result.provider === provider &&
     result.status === "manual_required" &&
-    result.reason === "INSUFFICIENT_PROVIDER_BALANCE"
+    result.reason === "PROVIDER_RETRY_RESTRICTED" &&
+    result.providerRejected === true
 ) {
 
     stage = "SAVE_MANUAL_REQUIRED";
 
     await store.markManualRequired({
         orderId,
-
         claimId,
-
         provider,
-
         subscriberId: expected.subscriberId,
-
         amount: expected.amount,
-
         reason: result.reason,
     });
 
-    console.warn(
-        "[Payment Guard] Insufficient provider balance:",
-        {
-            orderId,
-            provider,
-        }
-    );
+    console.log("[Payment Guard] SAWA manual required:", {
+        orderId,
+        provider,
+        reason: result.reason,
+    });
 
     return {
         success: false,
-
         orderId,
-
         provider,
-
         status: "manual_required",
-
         reason: result.reason,
+        providerRejected: true,
     };
 }
 
+
+
+    // SAWA must not bypass the acceptance flow
+
+    if (provider === "sawa") {
+
+      stage = "VALIDATE_ACCEPTANCE";
+
+      throw new Error("SAWA payment not accepted");
+    }
+
     // ========================================
-    // 5. Validate financial result
+    // 6. Handle VIEW insufficient balance
+    // ========================================
+
+    if (
+      provider === "view" &&
+      result?.success === false &&
+      result.provider === provider &&
+      result.status === "manual_required" &&
+      result.reason === "INSUFFICIENT_PROVIDER_BALANCE"
+    ) {
+
+      stage = "SAVE_MANUAL_REQUIRED";
+
+      await store.markManualRequired({
+        orderId,
+        claimId,
+        provider,
+        subscriberId: expected.subscriberId,
+        amount: expected.amount,
+        reason: result.reason,
+      });
+
+      console.warn(
+        "[Payment Guard] Insufficient provider balance:",
+        {
+          orderId,
+          provider,
+        }
+      );
+
+      return {
+        success: false,
+        orderId,
+        provider,
+        status: "manual_required",
+        reason: result.reason,
+      };
+    }
+
+    // ========================================
+    // 7. Validate financial result
     // ========================================
 
     stage = "VALIDATE_RECEIPT";
-if (
-    result?.success !== true ||
-    result.status !== "completed" ||
-    result.provider !== expected.provider ||
-    result.subscriberId !== expected.subscriberId ||
-    result.amount !== expected.amount ||
-    result.receiptNumber !== expected.receiptNumber ||
-    result.transactionId !== expected.transactionId ||
-    (
+
+    if (
+      result?.success !== true ||
+      result.status !== "completed" ||
+      result.provider !== expected.provider ||
+      result.subscriberId !== expected.subscriberId ||
+      result.amount !== expected.amount ||
+      result.receiptNumber !== expected.receiptNumber ||
+      result.transactionId !== expected.transactionId ||
+      (
         isInternalReference &&
         (
-            result.referenceType !== "internal" ||
-            result.verificationMethod !== "provider_response"
+          result.referenceType !== "internal" ||
+          result.verificationMethod !== "provider_response"
         )
-    )
-) {
-    throw new Error("Invalid verified payment result");
-}    // ========================================
-    // 6. Save completed payment
+      )
+    ) {
+      throw new Error("Invalid verified payment result");
+    }
+
+    // ========================================
+    // 8. Save completed payment
     // ========================================
 
     stage = "SAVE_COMPLETED";
@@ -234,7 +332,7 @@ if (
   } catch (error) {
 
     // ========================================
-    // 7. Handle uncertain result
+    // 9. Handle uncertain result
     // ========================================
 
     const reason = `${stage}_FAILED`;

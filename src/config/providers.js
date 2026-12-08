@@ -1,3 +1,4 @@
+
 import "dotenv/config";
 
 // ==========================================
@@ -32,6 +33,18 @@ const createProvider = (id, name, adapter = "ispcare") => {
       process.env[`${prefix}_PHONE_PREFIX`] || "",
 
     searchOperator: "like",
+
+    // Allow HTTP for SAWA only
+
+    allowInsecureHttp:
+      id === "sawa" &&
+      process.env.SAWA_ALLOW_INSECURE_HTTP === "true",
+
+    // SAWA phone lookup payment policy
+
+    allowPhoneLookupPayment:
+      id === "sawa" &&
+      process.env.SAWA_ALLOW_PHONE_LOOKUP_PAYMENT === "true",
   });
 };
 
@@ -51,8 +64,11 @@ export const providers = Object.freeze({
 
   mts: createProvider("mts", "MTS"),
 
-  line: createProvider("line", "Line"), 
+  line: createProvider("line", "Line"),
 
   scsnet: createProvider("scsnet", "SCSNet"),
-view: createProvider("view", "View", "view"), 
+
+  view: createProvider("view", "View", "view"),
+
+  sawa: createProvider("sawa", "SAWA", "sawa"),
 });

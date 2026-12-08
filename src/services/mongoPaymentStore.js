@@ -180,20 +180,21 @@ export function createMongoPaymentStore() {
       receiptNumber !== transactionId
     ) {
       throw new Error("Invalid confirmation details");
+
     }
-    const isInternalReference = provider === "view";
+const isInternalReference =
+    ["view", "sawa"].includes(provider);
 
 if (
     isInternalReference &&
-    receiptNumber !== `VIEW-${orderId}`
+    receiptNumber !== `${provider.toUpperCase()}-${orderId}`
 ) {
-    throw new Error("Invalid VIEW internal reference");
+    throw new Error("Invalid internal reference");
 }
 
 const referenceType = isInternalReference
     ? "internal"
     : "provider";
-
     try {
 
       const result = await AutomationPayment.updateOne(
@@ -500,6 +501,9 @@ const verificationMethod = isInternalReference
 
     return getPayment(orderId);
   };
+
+
+  
 const markManualRequired = async ({
     orderId,
     claimId,
@@ -509,15 +513,27 @@ const markManualRequired = async ({
     reason,
 }) => {
 
+    const isViewRejection =
+        provider === "view" &&
+        reason === "INSUFFICIENT_PROVIDER_BALANCE";
+
+    const isSawaRejection =
+        provider === "sawa" &&
+        reason === "PROVIDER_RETRY_RESTRICTED";
+
     if (
         ![orderId, claimId, subscriberId].every(validString) ||
-        provider !== "view" ||
-        reason !== "INSUFFICIENT_PROVIDER_BALANCE" ||
+        (!isViewRejection && !isSawaRejection) ||
         !Number.isSafeInteger(amount) ||
         amount <= 0
     ) {
-        throw new Error("Invalid manual payment transition");
+        throw new Error(
+            "Invalid manual payment transition"
+        );
     }
+
+    const reference =
+        `${provider.toUpperCase()}-${orderId}`;
 
     const result = await AutomationPayment.updateOne(
         {
@@ -535,12 +551,13 @@ const markManualRequired = async ({
 
             reference_type: "internal",
 
-            receipt_number: `VIEW-${orderId}`,
+            receipt_number: reference,
 
-            transaction_id: `VIEW-${orderId}`,
+            transaction_id: reference,
         },
         {
             $set: {
+
                 status: "manual_required",
 
                 stage: "provider_rejected",
@@ -569,6 +586,70 @@ const markManualRequired = async ({
     );
 };
 
+
+
+
+const markProviderAccepted = async ({
+    orderId,
+    claimId,
+    provider,
+    subscriberId,
+    amount,
+    receiptNumber,
+    transactionId,
+}) => {
+
+    if (
+        provider !== "sawa" ||
+        ![orderId, claimId, subscriberId].every(validString) ||
+        !Number.isSafeInteger(amount) ||
+        amount <= 0 ||
+        receiptNumber !== `SAWA-${orderId}` ||
+        transactionId !== receiptNumber
+    ) {
+        throw new Error("Invalid SAWA acceptance");
+    }
+
+    const result = await AutomationPayment.updateOne(
+        {
+            order_id: orderId,
+            claim_id: claimId,
+            provider,
+            subscriber_id: subscriberId,
+            amount,
+            receipt_number: receiptNumber,
+            transaction_id: transactionId,
+            reference_type: "internal",
+            status: "confirming",
+        },
+        {
+            $set: {
+
+                status: "verification_required",
+
+                stage: "provider_accepted",
+
+                reason: "PROVIDER_ACCEPTED_PENDING",
+
+                verification_method: "provider_response",
+            },
+        },
+        {
+            runValidators: true,
+        }
+    );
+
+    if (result.modifiedCount !== 1) {
+        throw new Error("Cannot save SAWA acceptance");
+    }
+
+    console.log(
+        "[Mongo Payment Store] SAWA payment accepted:",
+        { orderId, provider }
+    );
+};
+
+
   // =====================================
   // Export methods
   // =====================================
@@ -587,5 +668,6 @@ const markManualRequired = async ({
     markCompleted,
     markReconciledCompleted,
     markManualRequired,
+    markProviderAccepted,
   };
 }
